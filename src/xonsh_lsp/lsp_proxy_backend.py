@@ -17,9 +17,9 @@ from lsprotocol import types as lsp
 from pygls.lsp.client import LanguageClient
 
 from xonsh_lsp.preprocessing import (
+    PreprocessResult,
     map_position_from_processed,
     map_position_to_processed,
-    preprocess_with_mapping,
 )
 from xonsh_lsp.proxy_documents import ProxyDocuments
 from xonsh_lsp.proxy_editor_bridge import EditorBridge
@@ -38,6 +38,35 @@ KNOWN_BACKENDS: dict[str, list[str]] = {
     "pylsp": ["pylsp"],
     "ty": ["ty", "server"],
 }
+
+
+def _hover_markdown(contents: Any) -> str | None:
+    """Extract markdown content from a child hover result."""
+    if isinstance(contents, lsp.MarkupContent):
+        if contents.kind == lsp.MarkupKind.PlainText:
+            # Wrap plaintext (e.g. type signatures from ty) in a code fence
+            return f"```python\n{contents.value}\n```"
+        return contents.value
+    elif isinstance(contents, str):
+        return f"```python\n{contents}\n```"
+    elif isinstance(contents, list):
+        parts = []
+        for item in contents:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, lsp.MarkedString_Type1):
+                parts.append(f"```{item.language}\n{item.value}\n```")
+        return "\n\n".join(parts) if parts else None
+
+    return None
+
+
+def _copied_dict(mapping: dict[str, Any], key: str) -> dict[str, Any]:
+    return dict(mapping.get(key) or {})
+
+
+def _extend_paths(mapping: dict[str, Any], key: str, paths: list[str]) -> None:
+    mapping[key] = [*(mapping.get(key) or []), *paths]
 
 
 class LspProxyBackend:
@@ -378,26 +407,17 @@ class LspProxyBackend:
             return value
         value = dict(value) if isinstance(value, dict) else {}
         if section == "ty":
-            configuration = dict(value.get("configuration") or {})
-            environment = dict(configuration.get("environment") or {})
-            environment["extra-paths"] = [
-                *(environment.get("extra-paths") or []),
-                *self._shadow_paths,
-            ]
+            configuration = _copied_dict(value, "configuration")
+            environment = _copied_dict(configuration, "environment")
+            _extend_paths(environment, "extra-paths", self._shadow_paths)
             configuration["environment"] = environment
             value["configuration"] = configuration
         elif section == "python":
-            analysis = dict(value.get("analysis") or {})
-            analysis["extraPaths"] = [
-                *(analysis.get("extraPaths") or []),
-                *self._shadow_paths,
-            ]
+            analysis = _copied_dict(value, "analysis")
+            _extend_paths(analysis, "extraPaths", self._shadow_paths)
             value["analysis"] = analysis
         elif section == "python.analysis":
-            value["extraPaths"] = [
-                *(value.get("extraPaths") or []),
-                *self._shadow_paths,
-            ]
+            _extend_paths(value, "extraPaths", self._shadow_paths)
         return value
 
     def _sync_document(self, source: str, path: str | None) -> tuple[str, str]:
@@ -443,6 +463,25 @@ class LspProxyBackend:
 
         return uri, masked_source
 
+    def _sync_and_map(
+        self, source: str, path: str | None, *positions: tuple[int, int]
+    ) -> tuple[str, PreprocessResult, list[lsp.Position]]:
+        """Sync the document and map xonsh positions to the child's coordinates.
+
+        Returns:
+            Tuple of (child_uri, preprocess_result, mapped_positions).
+        """
+        uri, _ = self._sync_document(source, path)
+        state = self._documents.sync_state[uri]
+        preprocess_result = state.preprocess_result
+        mapped: list[lsp.Position] = []
+        for line, col in positions:
+            mapped_line, mapped_col = map_position_to_processed(preprocess_result, line, col)
+            mapped.append(
+                lsp.Position(line=mapped_line + state.preamble_lines, character=mapped_col)
+            )
+        return uri, preprocess_result, mapped
+
     async def get_completions(
         self, source: str, line: int, col: int, path: str | None = None
     ) -> list[lsp.CompletionItem]:
@@ -451,19 +490,12 @@ class LspProxyBackend:
             return []
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, _, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_completion_async(
                 lsp.CompletionParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                 )
             )
 
@@ -495,43 +527,19 @@ class LspProxyBackend:
             return None
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, _, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_hover_async(
                 lsp.HoverParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                 )
             )
 
             if result is None:
                 return None
 
-            # Extract markdown content
-            if isinstance(result.contents, lsp.MarkupContent):
-                if result.contents.kind == lsp.MarkupKind.PlainText:
-                    # Wrap plaintext (e.g. type signatures from ty) in a code fence
-                    return f"```python\n{result.contents.value}\n```"
-                return result.contents.value
-            elif isinstance(result.contents, str):
-                return f"```python\n{result.contents}\n```"
-            elif isinstance(result.contents, list):
-                parts = []
-                for item in result.contents:
-                    if isinstance(item, str):
-                        parts.append(item)
-                    elif isinstance(item, lsp.MarkedString_Type1):
-                        parts.append(f"```{item.language}\n{item.value}\n```")
-                return "\n\n".join(parts) if parts else None
-
-            return None
+            return _hover_markdown(result.contents)
 
         except Exception as e:
             logger.debug(f"Proxy hover error: {e}")
@@ -545,19 +553,12 @@ class LspProxyBackend:
             return []
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, preprocess_result, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_definition_async(
                 lsp.DefinitionParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                 )
             )
 
@@ -575,19 +576,12 @@ class LspProxyBackend:
             return []
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, preprocess_result, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_references_async(
                 lsp.ReferenceParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                     context=lsp.ReferenceContext(include_declaration=True),
                 )
             )
@@ -614,19 +608,12 @@ class LspProxyBackend:
             return None
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, _, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_rename_async(
                 lsp.RenameParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                     new_name=new_name,
                 )
             )
@@ -710,19 +697,12 @@ class LspProxyBackend:
             return None
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            mapped_line, mapped_col = map_position_to_processed(
-                preprocess_result, line, col
-            )
-            mapped_line += self._documents.preamble_offset(uri)
+            uri, _, [position] = self._sync_and_map(source, path, (line, col))
 
             result = await self._client.text_document_signature_help_async(
                 lsp.SignatureHelpParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
-                    position=lsp.Position(line=mapped_line, character=mapped_col),
+                    position=position,
                 )
             )
 
@@ -740,24 +720,18 @@ class LspProxyBackend:
             return []
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            preamble = self._documents.preamble_offset(uri)
-
             # Map range to preprocessed coordinates + preamble offset
-            mapped_start, _ = map_position_to_processed(preprocess_result, start_line, 0)
-            mapped_end, _ = map_position_to_processed(preprocess_result, end_line, 0)
-            mapped_start += preamble
-            mapped_end += preamble
+            uri, preprocess_result, [mapped_start, mapped_end] = self._sync_and_map(
+                source, path, (start_line, 0), (end_line, 0)
+            )
+            preamble = self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_inlay_hint_async(
                 lsp.InlayHintParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
                     range=lsp.Range(
-                        start=lsp.Position(line=mapped_start, character=0),
-                        end=lsp.Position(line=mapped_end, character=0),
+                        start=lsp.Position(line=mapped_start.line, character=0),
+                        end=lsp.Position(line=mapped_end.line, character=0),
                     ),
                 )
             )
@@ -911,28 +885,17 @@ class LspProxyBackend:
             return None
 
         try:
-            preprocess_result = preprocess_with_mapping(source)
-            uri = self._documents.file_uri(path)
-            self._sync_document(source, path)
-
-            preamble = self._documents.preamble_offset(uri)
-
             # Map range to preprocessed coordinates + preamble offset
-            mapped_start_line, mapped_start_char = map_position_to_processed(
-                preprocess_result, start_line, start_char
+            uri, _, [mapped_start, mapped_end] = self._sync_and_map(
+                source, path, (start_line, start_char), (end_line, end_char)
             )
-            mapped_end_line, mapped_end_char = map_position_to_processed(
-                preprocess_result, end_line, end_char
-            )
-            mapped_start_line += preamble
-            mapped_end_line += preamble
 
             result = await self._client.text_document_semantic_tokens_range_async(
                 lsp.SemanticTokensRangeParams(
                     text_document=lsp.TextDocumentIdentifier(uri=uri),
                     range=lsp.Range(
-                        start=lsp.Position(line=mapped_start_line, character=mapped_start_char),
-                        end=lsp.Position(line=mapped_end_line, character=mapped_end_char),
+                        start=mapped_start,
+                        end=mapped_end,
                     ),
                 )
             )
