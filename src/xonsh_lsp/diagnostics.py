@@ -334,55 +334,73 @@ class XonshDiagnosticsProvider:
                         return _get_text(child)
             return None
 
-        def visit(node) -> None:
-            # Pattern A: aliases['name'] = ...
-            if node.type == "assignment":
-                left = node.child_by_field_name("left")
-                if left is not None and left.type == "subscript":
-                    value = left.child_by_field_name("value")
-                    subscript = left.child_by_field_name("subscript")
-                    if (
-                        value is not None
-                        and _get_text(value) == "aliases"
-                        and subscript is not None
-                    ):
-                        name = _extract_string_content(subscript)
-                        if name:
-                            aliases.add(name)
+        def _alias_from_assignment(node) -> str | None:
+            """Pattern A: aliases['name'] = ..."""
+            left = node.child_by_field_name("left")
+            if left is None or left.type != "subscript":
+                return None
+            value = left.child_by_field_name("value")
+            subscript = left.child_by_field_name("subscript")
+            if value is None or subscript is None or _get_text(value) != "aliases":
+                return None
+            return _extract_string_content(subscript)
 
-            # Patterns B & C: @aliases.register / @aliases.register("name")
+        def _decorated_function_name(node) -> str | None:
+            func_def = node.child_by_field_name("definition")
+            if func_def is None:
+                func_def = next(
+                    (c for c in node.children if c.type == "function_definition"),
+                    None,
+                )
+            if func_def is None:
+                return None
+            name_node = func_def.child_by_field_name("name")
+            if name_node is None:
+                return None
+            return _get_text(name_node)
+
+        def _alias_from_call(call) -> str | None:
+            """Pattern C: @aliases.register("name")"""
+            func = call.child_by_field_name("function")
+            if func is None or not _is_aliases_attr(func):
+                return None
+            args = call.child_by_field_name("arguments")
+            if args is None:
+                return None
+            for arg in args.children:
+                name = _extract_string_content(arg)
+                if name:
+                    return name
+            return None
+
+        def _alias_from_decorator_expr(node, expr) -> str | None:
+            if _is_aliases_attr(expr):
+                # Pattern B: @aliases.register (bare attribute), strip leading _
+                fname = _decorated_function_name(node)
+                return fname.lstrip("_") if fname is not None else None
+            if expr.type == "call":
+                return _alias_from_call(expr)
+            return None
+
+        def _aliases_from_decorated(node) -> None:
+            for child in node.children:
+                if child.type != "decorator":
+                    continue
+                # The decorator's expression is its child (skip the '@')
+                for expr in child.children:
+                    if expr.type == "comment" or _get_text(expr) == "@":
+                        continue
+                    name = _alias_from_decorator_expr(node, expr)
+                    if name:
+                        aliases.add(name)
+
+        def visit(node) -> None:
+            if node.type == "assignment":
+                name = _alias_from_assignment(node)
+                if name:
+                    aliases.add(name)
             elif node.type == "decorated_definition":
-                for child in node.children:
-                    if child.type == "decorator":
-                        # The decorator's expression is its child (skip the '@')
-                        for deco_child in child.children:
-                            if deco_child.type == "comment" or _get_text(deco_child) == "@":
-                                continue
-                            # Pattern B: @aliases.register (bare attribute)
-                            if _is_aliases_attr(deco_child):
-                                # Get function name, strip leading _
-                                func_def = node.child_by_field_name("definition")
-                                if func_def is None:
-                                    for c in node.children:
-                                        if c.type == "function_definition":
-                                            func_def = c
-                                            break
-                                if func_def is not None:
-                                    name_node = func_def.child_by_field_name("name")
-                                    if name_node is not None:
-                                        fname = _get_text(name_node)
-                                        aliases.add(fname.lstrip("_"))
-                            # Pattern C: @aliases.register("name") (call)
-                            elif deco_child.type == "call":
-                                func = deco_child.child_by_field_name("function")
-                                if func is not None and _is_aliases_attr(func):
-                                    args = deco_child.child_by_field_name("arguments")
-                                    if args is not None:
-                                        for arg in args.children:
-                                            name = _extract_string_content(arg)
-                                            if name:
-                                                aliases.add(name)
-                                                break
+                _aliases_from_decorated(node)
 
             for child in node.children:
                 visit(child)
