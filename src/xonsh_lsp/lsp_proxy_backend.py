@@ -10,8 +10,6 @@ and handles asynchronous diagnostics.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
@@ -19,12 +17,13 @@ from lsprotocol import types as lsp
 from pygls.lsp.client import LanguageClient
 
 from xonsh_lsp.preprocessing import (
-    PreprocessResult,
     map_position_from_processed,
     map_position_to_processed,
     preprocess_with_mapping,
 )
-from xonsh_lsp.python_backend_common import remap_text_edit
+from xonsh_lsp.proxy_documents import ProxyDocuments
+from xonsh_lsp.proxy_editor_bridge import EditorBridge
+from xonsh_lsp.proxy_semantic_tokens import SemanticTokenRemapper
 from xonsh_lsp.shadow_tree import ShadowTree
 
 if TYPE_CHECKING:
@@ -39,182 +38,6 @@ KNOWN_BACKENDS: dict[str, list[str]] = {
     "pylsp": ["pylsp"],
     "ty": ["ty", "server"],
 }
-
-# Directories never scanned for sibling .xsh modules.
-# Stub declarations prepended to preprocessed source so the child backend
-# recognises xonsh placeholder variables (__xonsh_env__, etc.) and xonsh
-# Path extensions (.cd(), .mkdir() returning self, etc.).
-#
-# __xonsh_env__ is generated per document as a TypedDict so that subscript
-# access (__xonsh_env__["HOME"]) types as ``str``, __xonsh_env__["XONSH_DEBUG"]
-# as ``int``, etc. — see build_xonsh_env_typed_dict_lines.
-# File-level pragma suppresses the not-required-access warning on
-# ``__xonsh_env__["X"]`` — xonsh treats env vars as defaulted, so flagging
-# every subscript as "may be missing" is noise, not a real bug.
-_XONSH_PREAMBLE_HEAD = [
-    "# pyright: reportTypedDictNotRequiredAccess=false",
-    "import typing as __xonsh_typing__",
-    "import pathlib as __xonsh_pathlib__",
-]
-_XONSH_PREAMBLE_TAIL = [
-    "__xonsh_env__: __xonsh_env_dict__ = {}  # type: ignore",
-    "__xonsh_subproc__: __xonsh_typing__.Any = None",
-    "__xonsh_at__: __xonsh_typing__.Any = None",
-    "class __xonsh_Path__(__xonsh_pathlib__.Path):",
-    "    def cd(self) -> '__xonsh_Path__': ...",
-    "    def mkdir(self, *a: __xonsh_typing__.Any, "
-    "**kw: __xonsh_typing__.Any) -> '__xonsh_Path__': ...",
-    "    def __truediv__(self, o: __xonsh_typing__.Any) -> '__xonsh_Path__': ...",
-    "    def __enter__(self) -> '__xonsh_Path__': ...",
-    "    def __exit__(self, *a: __xonsh_typing__.Any) -> None: ...",
-]
-
-
-def _build_xonsh_preamble(user_env_vars: set[str]) -> tuple[str, int]:
-    """Return (preamble_text, line_count) for the given doc's user env vars."""
-    from .xonsh_types import build_xonsh_env_typed_dict_lines
-
-    typed_dict_lines = build_xonsh_env_typed_dict_lines(user_env_vars)
-    all_lines = _XONSH_PREAMBLE_HEAD + typed_dict_lines + _XONSH_PREAMBLE_TAIL
-    return "\n".join(all_lines) + "\n", len(all_lines)
-
-
-# Baseline line count for documents with no user-defined env vars. Variable
-# (depends on the size of the env-var registry) but stable across runs.
-_XONSH_PREAMBLE_LINE_COUNT = _build_xonsh_preamble(set())[1]
-
-
-# Mapping from xonsh node types to semantic token type names.
-# Used to emit synthetic tokens for xonsh constructs that replace child tokens.
-_XONSH_SEMANTIC_TOKEN_TYPES: dict[str, str] = {
-    "env_variable": "variable",
-    "env_variable_braced": "variable",
-    "captured_subprocess": "macro",
-    "captured_subprocess_object": "macro",
-    "uncaptured_subprocess": "macro",
-    "uncaptured_subprocess_object": "macro",
-    "tokenized_substitution": "macro",
-    "python_evaluation": "variable",
-    "at_object": "variable",
-    "path_string": "string",
-    "macro_call": "function",
-    "regex_glob": "string",
-    "glob_pattern": "string",
-    "formatted_glob": "string",
-    "custom_function_glob": "string",
-    "glob_path": "string",
-    "regex_path_glob": "string",
-}
-
-
-@dataclass
-class _SyncState:
-    """Per-document synchronization state stored after each sync."""
-
-    preprocess_result: PreprocessResult
-    preamble_lines: int = 0
-
-
-def _token_in_replacement(
-    mapping: list[tuple[int, int]], proc_start: int, proc_end: int
-) -> bool:
-    """Check if a token falls entirely within a non-1:1 mapping segment.
-
-    Returns True when both proc_start and proc_end lie in the same segment
-    whose processed range differs from its original range (i.e. a replacement).
-    Tokens in such segments have no meaningful original position.
-    """
-    for i in range(len(mapping) - 1):
-        seg_orig_start = mapping[i][0]
-        seg_proc_start = mapping[i][1]
-        seg_orig_end = mapping[i + 1][0]
-        seg_proc_end = mapping[i + 1][1]
-
-        if seg_proc_start <= proc_start and proc_end <= seg_proc_end:
-            # Token is within this segment
-            return (seg_proc_end - seg_proc_start) != (seg_orig_end - seg_orig_start)
-
-    return False
-
-
-def _decode_semantic_tokens(data: list[int]) -> list[tuple[int, int, int, int, int]]:
-    """Decode delta-encoded groups of 5 into absolute positions.
-
-    Format: [deltaLine, deltaStartChar, length, tokenType, tokenModifiers, ...]
-    """
-    absolute_tokens: list[tuple[int, int, int, int, int]] = []
-    current_line = 0
-    current_char = 0
-    for i in range(0, len(data), 5):
-        delta_line = data[i]
-        delta_char = data[i + 1]
-        length = data[i + 2]
-        token_type = data[i + 3]
-        token_modifiers = data[i + 4]
-
-        if delta_line > 0:
-            current_line += delta_line
-            current_char = delta_char
-        else:
-            current_char += delta_char
-
-        absolute_tokens.append(
-            (current_line, current_char, length, token_type, token_modifiers)
-        )
-    return absolute_tokens
-
-
-def _encode_semantic_tokens(tokens: list[tuple[int, int, int, int, int]]) -> list[int]:
-    """Re-encode sorted absolute tokens to delta format."""
-    encoded: list[int] = []
-    prev_line = 0
-    prev_char = 0
-    for line, char, length, token_type, token_modifiers in tokens:
-        delta_line = line - prev_line
-        if delta_line > 0:
-            delta_char = char
-        else:
-            delta_char = char - prev_char
-
-        encoded.extend([delta_line, delta_char, length, token_type, token_modifiers])
-        prev_line = line
-        prev_char = char
-    return encoded
-
-
-def _original_line_of(pp: PreprocessResult, pre_line: int) -> int | None:
-    """Map preprocessed line to original line, accounting for added import lines.
-
-    Returns None for lines that are themselves added import lines.
-    """
-    if pp.added_lines_before <= 0:
-        return pre_line
-    if pre_line >= pp.added_line_position + pp.added_lines_before:
-        return pre_line - pp.added_lines_before
-    if pre_line >= pp.added_line_position:
-        return None
-    return pre_line
-
-
-def _xonsh_replacement_tokens(
-    pp: PreprocessResult,
-) -> list[tuple[int, int, int, int, int]]:
-    """Synthetic tokens for single-line xonsh replacement regions."""
-    from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
-
-    tokens: list[tuple[int, int, int, int, int]] = []
-    for rr_start_line, rr_start_col, rr_end_line, rr_end_col, rr_type in pp.replacement_regions:
-        if rr_start_line != rr_end_line:
-            continue  # skip multi-line replacements
-        if rr_start_line in pp.masked_lines:
-            continue
-        token_type_name = _XONSH_SEMANTIC_TOKEN_TYPES.get(rr_type)
-        if token_type_name and token_type_name in SEMANTIC_TOKEN_TYPES:
-            type_idx = SEMANTIC_TOKEN_TYPES.index(token_type_name)
-            tokens.append(
-                (rr_start_line, rr_start_col, rr_end_col - rr_start_col, type_idx, 0)
-            )
-    return tokens
 
 
 class LspProxyBackend:
@@ -245,15 +68,11 @@ class LspProxyBackend:
         self._command = command
         self._client: LanguageClient | None = None
         self._on_diagnostics = on_diagnostics
-        self._backend_settings = backend_settings or {}
-        self._server: LanguageServer | None = server
-        self._doc_versions: dict[str, int] = {}
-        self._uri_map: dict[str, str] = {}  # py_uri -> original_uri
         self._workspace_root: str | None = None
         self._started = False
-        self._sync_state: dict[str, _SyncState] = {}  # uri -> per-doc state
-        self._semantic_type_remap: list[int] = []
-        self._semantic_modifier_remap: list[int] = []
+        self._documents = ProxyDocuments()
+        self._semantic_tokens = SemanticTokenRemapper()
+        self._editor = EditorBridge(server, backend_settings or {})
         self._shadow = ShadowTree(None)
 
     async def start(self, workspace_root: str | None = None) -> None:
@@ -291,26 +110,26 @@ class LspProxyBackend:
         async def on_work_done_progress_create(
             params: lsp.WorkDoneProgressCreateParams,
         ) -> None:
-            await self._handle_progress_create(params)
+            await self._editor.progress_create(params)
 
         @self._client.feature(lsp.PROGRESS)
         def on_progress(params: lsp.ProgressParams) -> None:
-            self._handle_progress(params)
+            self._editor.progress(params)
 
         # Forward workspace/inlayHint/refresh from child to editor
         @self._client.feature(lsp.WORKSPACE_INLAY_HINT_REFRESH)
         async def on_inlay_hint_refresh(params: None) -> None:
-            await self._handle_inlay_hint_refresh()
+            await self._editor.inlay_hint_refresh()
 
         # Forward workspace/semanticTokens/refresh from child to editor
         @self._client.feature(lsp.WORKSPACE_SEMANTIC_TOKENS_REFRESH)
         async def on_semantic_tokens_refresh(params: None) -> None:
-            await self._handle_semantic_tokens_refresh()
+            await self._editor.semantic_tokens_refresh()
 
         # Forward window/logMessage from child (avoids "unknown method" warnings)
         @self._client.feature(lsp.WINDOW_LOG_MESSAGE)
         def on_log_message(params: lsp.LogMessageParams) -> None:
-            self._handle_log_message(params)
+            self._editor.log_message(params)
 
         # Guard against pygls setting results on already-cancelled futures.
         # This happens when Zed cancels a request (e.g. cursor moved) but the
@@ -403,14 +222,14 @@ class LspProxyBackend:
                     ),
                     root_uri=workspace_uri,
                     workspace_folders=workspace_folders,
-                    initialization_options=self._backend_settings or None,
+                    initialization_options=self._editor.backend_settings or None,
                 )
             )
             server_info = getattr(result, 'server_info', None)
             logger.info(f"PROXY: backend initialized: {server_info}")
 
             # Build semantic token legend remap arrays
-            self._build_semantic_legend_remap(result)
+            self._semantic_tokens.build_legend_remap(result)
         except Exception as e:
             logger.error(f"PROXY: initialization failed: {e}")
             await self._try_stop_client()
@@ -488,7 +307,7 @@ class LspProxyBackend:
         for target in self._shadow.root.rglob("*.py"):
             source = self._shadow.source_of(target)
             if source is not None:
-                self._uri_map[target.as_uri()] = source.as_uri()
+                self._documents.uri_map[target.as_uri()] = source.as_uri()
 
     def _write_shadow(self, path: Path) -> Path | None:
         """Mirror one .xsh file and route navigation back to the real file.
@@ -497,7 +316,7 @@ class LspProxyBackend:
         """
         target = self._shadow.write(path)
         if target is not None:
-            self._uri_map[target.as_uri()] = path.as_uri()
+            self._documents.uri_map[target.as_uri()] = path.as_uri()
         return target
 
     def _notify_child(self, target: Path, change: lsp.FileChangeType) -> None:
@@ -550,7 +369,7 @@ class LspProxyBackend:
         target = self._shadow.remove(Path(path))
         if target is None:
             return
-        self._uri_map.pop(target.as_uri(), None)
+        self._documents.uri_map.pop(target.as_uri(), None)
         self._notify_child(target, lsp.FileChangeType.Deleted)
 
     def _inject_extra_paths(self, section: str, value: Any) -> Any:
@@ -581,24 +400,10 @@ class LspProxyBackend:
             ]
         return value
 
-    def _file_uri(self, path: str | None) -> str:
-        """Convert a file path to a URI with .py extension.
-
-        Backends like Pyright ignore files without a .py extension,
-        so we rewrite .xsh/.xonshrc URIs to .py for the child.
-        """
-        if path is None:
-            return "file:///untitled.py"
-        p = Path(path)
-        if p.suffix in (".xsh", ".xonshrc") or p.name in (".xonshrc", "xonshrc"):
-            p = p.with_suffix(".py")
-        return p.as_uri()
-
     def _sync_document(self, source: str, path: str | None) -> tuple[str, str]:
         """Synchronize document content with the child LSP server.
 
-        Preprocesses xonsh source to Python, masks xonsh-only lines,
-        prepends stub declarations, and sends didOpen/didChange to the child.
+        Sends didOpen the first time a document is seen, didChange afterwards.
 
         Returns:
             Tuple of (uri, final_source_sent_to_child).
@@ -606,67 +411,27 @@ class LspProxyBackend:
         if self._client is None:
             return ("", "")
 
-        preprocess_result = preprocess_with_mapping(source)
-        masked_source = preprocess_result.source
+        uri, masked_source, version = self._documents.sync(source, path)
 
-        # Alias Path to __xonsh_Path__ so xonsh Path extensions
-        # (.cd(), .mkdir() returning self, etc.) are available without
-        # shifting column positions (which would break position mapping).
-        has_xonsh_path = "Path(" in masked_source
-        if has_xonsh_path:
-            lines = masked_source.split("\n")
-            for i, line in enumerate(lines):
-                if line.strip() == "from pathlib import Path":
-                    lines[i] = "Path = __xonsh_Path__"
-                    break
-            masked_source = "\n".join(lines)
-
-        # Prepend stub declarations when xonsh placeholders or Path are present
-        preamble_lines = 0
-        if has_xonsh_path or any(
-            p in preprocess_result.source
-            for p in ("__xonsh_env__", "__xonsh_subproc__", "__xonsh_at__")
-        ):
-            preamble_text, preamble_lines = _build_xonsh_preamble(
-                preprocess_result.user_env_vars
-            )
-            masked_source = preamble_text + masked_source
-
-        uri = self._file_uri(path)
-
-        # Store per-document state for position mapping in diagnostics
-        self._sync_state[uri] = _SyncState(
-            preprocess_result=preprocess_result,
-            preamble_lines=preamble_lines,
-        )
-
-        # Track mapping from .py URI back to original URI
-        if path is not None:
-            original_uri = Path(path).as_uri()
-            if uri != original_uri:
-                self._uri_map[uri] = original_uri
-
-        if uri not in self._doc_versions:
+        if version == 0:
             # First time seeing this document - send didOpen
-            self._doc_versions[uri] = 0
             self._client.text_document_did_open(
                 lsp.DidOpenTextDocumentParams(
                     text_document=lsp.TextDocumentItem(
                         uri=uri,
                         language_id="python",
-                        version=self._doc_versions[uri],
+                        version=version,
                         text=masked_source,
                     )
                 )
             )
         else:
             # Document already open - send didChange with full content
-            self._doc_versions[uri] += 1
             self._client.text_document_did_change(
                 lsp.DidChangeTextDocumentParams(
                     text_document=lsp.VersionedTextDocumentIdentifier(
                         uri=uri,
-                        version=self._doc_versions[uri],
+                        version=version,
                     ),
                     content_changes=[
                         lsp.TextDocumentContentChangeWholeDocument(
@@ -678,11 +443,6 @@ class LspProxyBackend:
 
         return uri, masked_source
 
-    def _preamble_offset(self, uri: str) -> int:
-        """Return the number of preamble lines added for a document."""
-        state = self._sync_state.get(uri)
-        return state.preamble_lines if state else 0
-
     async def get_completions(
         self, source: str, line: int, col: int, path: str | None = None
     ) -> list[lsp.CompletionItem]:
@@ -692,13 +452,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_completion_async(
                 lsp.CompletionParams(
@@ -736,13 +496,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_hover_async(
                 lsp.HoverParams(
@@ -786,13 +546,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_definition_async(
                 lsp.DefinitionParams(
@@ -801,7 +561,7 @@ class LspProxyBackend:
                 )
             )
 
-            return self._normalize_locations(result, preprocess_result, path)
+            return self._documents.normalize_locations(result, preprocess_result, path)
 
         except Exception as e:
             logger.debug(f"Proxy definition error: {e}")
@@ -816,13 +576,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_references_async(
                 lsp.ReferenceParams(
@@ -835,7 +595,7 @@ class LspProxyBackend:
             if result is None:
                 return []
 
-            return self._normalize_locations(result, preprocess_result, path)
+            return self._documents.normalize_locations(result, preprocess_result, path)
 
         except Exception as e:
             logger.debug(f"Proxy references error: {e}")
@@ -855,13 +615,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_rename_async(
                 lsp.RenameParams(
@@ -874,86 +634,11 @@ class LspProxyBackend:
             if result is None:
                 return None
 
-            return self._remap_workspace_edit(result)
+            return self._documents.remap_workspace_edit(result)
 
         except Exception as e:
             logger.debug(f"Proxy rename error: {e}")
             return None
-
-    def _remap_workspace_edit(
-        self,
-        edit: lsp.WorkspaceEdit,
-    ) -> lsp.WorkspaceEdit | None:
-        """Remap a WorkspaceEdit from child coordinates to original xonsh.
-
-        Edits targeting any document this proxy synced (every open xonsh doc,
-        not just the current one) are in that document's preprocessed +
-        preamble-shifted coordinates and are remapped with its own sync state.
-        Edits to files the child read from disk pass through unchanged.
-
-        Only `changes` and `TextDocumentEdit` entries in `document_changes` are
-        kept. File-level operations (create/rename/delete file) are dropped.
-
-        Fails closed: if any edit to a synced document cannot be mapped back
-        (masked line, preamble region), the whole rename is refused — applying
-        a partial rename would silently corrupt code.
-        """
-
-        def remap_edits(
-            child_uri: str, edits: Sequence[lsp.TextEdit]
-        ) -> tuple[str, list[lsp.TextEdit]] | None:
-            original_uri = self._uri_map.get(child_uri, child_uri)
-            state = self._sync_state.get(child_uri)
-            remapped: list[lsp.TextEdit] = []
-            for e in edits:
-                text_edit = remap_text_edit(
-                    state.preprocess_result if state else None,
-                    e.range.start.line,
-                    e.range.start.character,
-                    e.range.end.line,
-                    e.range.end.character,
-                    e.new_text,
-                    is_current=state is not None,
-                    preamble_offset=state.preamble_lines if state else 0,
-                )
-                if text_edit is None:
-                    logger.debug(
-                        f"Unmappable rename edit in {child_uri}; refusing rename"
-                    )
-                    return None
-                remapped.append(text_edit)
-            return original_uri, remapped
-
-        changes: dict[str, list[lsp.TextEdit]] = {}
-
-        if edit.changes:
-            for child_uri, edits in edit.changes.items():
-                result = remap_edits(child_uri, edits)
-                if result is None:
-                    return None
-                target_uri, remapped = result
-                if remapped:
-                    changes.setdefault(target_uri, []).extend(remapped)
-
-        if edit.document_changes:
-            for doc_change in edit.document_changes:
-                if not isinstance(doc_change, lsp.TextDocumentEdit):
-                    continue  # drop file-level operations for now
-                child_uri = doc_change.text_document.uri
-                text_edits = [
-                    te for te in doc_change.edits if isinstance(te, lsp.TextEdit)
-                ]
-                result = remap_edits(child_uri, text_edits)
-                if result is None:
-                    return None
-                target_uri, remapped = result
-                if remapped:
-                    changes.setdefault(target_uri, []).extend(remapped)
-
-        if not changes:
-            return None
-
-        return lsp.WorkspaceEdit(changes=changes)
 
     async def get_diagnostics(
         self, source: str, path: str | None = None
@@ -982,7 +667,7 @@ class LspProxyBackend:
             return []
 
         try:
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             result = await self._client.text_document_document_symbol_async(
@@ -1026,13 +711,13 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             mapped_line, mapped_col = map_position_to_processed(
                 preprocess_result, line, col
             )
-            mapped_line += self._preamble_offset(uri)
+            mapped_line += self._documents.preamble_offset(uri)
 
             result = await self._client.text_document_signature_help_async(
                 lsp.SignatureHelpParams(
@@ -1056,10 +741,10 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
-            preamble = self._preamble_offset(uri)
+            preamble = self._documents.preamble_offset(uri)
 
             # Map range to preprocessed coordinates + preamble offset
             mapped_start, _ = map_position_to_processed(preprocess_result, start_line, 0)
@@ -1142,11 +827,11 @@ class LspProxyBackend:
             symbols: list[lsp.WorkspaceSymbol] = []
             for item in result:
                 if isinstance(item, lsp.WorkspaceSymbol):
-                    self._remap_workspace_symbol_uri(item)
+                    self._documents.remap_workspace_symbol_uri(item)
                     symbols.append(item)
                 elif isinstance(item, lsp.SymbolInformation):
                     # Convert SymbolInformation to WorkspaceSymbol
-                    original_uri = self._uri_map.get(
+                    original_uri = self._documents.uri_map.get(
                         item.location.uri, item.location.uri
                     )
                     symbols.append(
@@ -1176,7 +861,7 @@ class LspProxyBackend:
 
         try:
             resolved = await self._client.workspace_symbol_resolve_async(symbol)
-            self._remap_workspace_symbol_uri(resolved)
+            self._documents.remap_workspace_symbol_uri(resolved)
             return resolved
         except Exception as e:
             logger.debug(f"Proxy workspace symbol resolve error: {e}")
@@ -1190,7 +875,7 @@ class LspProxyBackend:
             return None
 
         try:
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
             result = await self._client.text_document_semantic_tokens_full_async(
@@ -1202,11 +887,11 @@ class LspProxyBackend:
             if result is None:
                 return None
 
-            state = self._sync_state.get(uri)
+            state = self._documents.sync_state.get(uri)
             if state is None:
                 return result
 
-            return self._remap_semantic_tokens(result.data, state)
+            return self._semantic_tokens.remap(result.data, state)
 
         except Exception as e:
             logger.debug(f"Proxy semantic tokens error: {e}")
@@ -1227,10 +912,10 @@ class LspProxyBackend:
 
         try:
             preprocess_result = preprocess_with_mapping(source)
-            uri = self._file_uri(path)
+            uri = self._documents.file_uri(path)
             self._sync_document(source, path)
 
-            preamble = self._preamble_offset(uri)
+            preamble = self._documents.preamble_offset(uri)
 
             # Map range to preprocessed coordinates + preamble offset
             mapped_start_line, mapped_start_char = map_position_to_processed(
@@ -1255,384 +940,31 @@ class LspProxyBackend:
             if result is None:
                 return None
 
-            state = self._sync_state.get(uri)
+            state = self._documents.sync_state.get(uri)
             if state is None:
                 return result
 
-            return self._remap_semantic_tokens(result.data, state)
+            return self._semantic_tokens.remap(result.data, state)
 
         except Exception as e:
             logger.debug(f"Proxy semantic tokens range error: {e}")
             return None
 
-    def _remap_semantic_tokens(
-        self, data: list[int], state: _SyncState
-    ) -> lsp.SemanticTokens | None:
-        """Remap semantic token data from child coordinates to original.
-
-        Decodes delta-encoded token positions to absolute, subtracts preamble,
-        maps columns back via preprocessing, filters preamble/masked tokens,
-        remaps type/modifier indices, and re-encodes to delta format.
-        """
-        if not data:
-            return lsp.SemanticTokens(data=[])
-
-        # Pass 1: remap non-replacement tokens from child
-        remapped: list[tuple[int, int, int, int, int]] = []
-        for token in _decode_semantic_tokens(data):
-            remapped_token = self._remap_child_token(token, state)
-            if remapped_token is not None:
-                remapped.append(remapped_token)
-
-        # Pass 2: emit synthetic tokens for xonsh replacement regions
-        remapped.extend(_xonsh_replacement_tokens(state.preprocess_result))
-
-        # Sort by (line, char) for proper delta encoding
-        remapped.sort(key=lambda t: (t[0], t[1]))
-
-        return lsp.SemanticTokens(data=_encode_semantic_tokens(remapped))
-
-    def _remap_child_token(
-        self, token: tuple[int, int, int, int, int], state: _SyncState
-    ) -> tuple[int, int, int, int, int] | None:
-        """Map one absolute child token to original coordinates, or None to drop it."""
-        abs_line, abs_char, length, token_type, token_modifiers = token
-        pp = state.preprocess_result
-
-        # Subtract preamble
-        pre_line = abs_line - state.preamble_lines
-        if pre_line < 0:
-            return None  # token is in preamble — skip
-
-        orig_line = _original_line_of(pp, pre_line)
-        if orig_line is None:
-            return None  # token on added import line — skip
-
-        # Get line mapping for column remapping
-        mapping = (
-            pp.line_mappings[orig_line]
-            if orig_line < len(pp.line_mappings)
-            else []
-        )
-
-        # Skip tokens that fall within a replacement region (e.g.
-        # __xonsh_env__["PATH"] replacing $PATH) — handled by pass 2.
-        if _token_in_replacement(mapping, abs_char, abs_char + length):
-            return None
-
-        # Map start and end positions back from preprocessed coordinates
-        orig_line, orig_char = map_position_from_processed(
-            pp, pre_line, abs_char
-        )
-        _, orig_end_char = map_position_from_processed(
-            pp, pre_line, abs_char + length
-        )
-
-        # Recompute length in original coordinates
-        orig_length = orig_end_char - orig_char
-        if orig_length <= 0:
-            return None  # token collapsed
-
-        # Filter masked lines
-        if orig_line in pp.masked_lines:
-            return None
-
-        token_type, token_modifiers = self._remap_token_legend(token_type, token_modifiers)
-        return (orig_line, orig_char, orig_length, token_type, token_modifiers)
-
-    def _remap_token_legend(self, token_type: int, token_modifiers: int) -> tuple[int, int]:
-        """Remap token type and modifiers via legend remap arrays."""
-        if self._semantic_type_remap and token_type < len(self._semantic_type_remap):
-            token_type = self._semantic_type_remap[token_type]
-
-        if self._semantic_modifier_remap and token_modifiers != 0:
-            token_modifiers = self._remap_modifier_bitmask(token_modifiers)
-
-        return token_type, token_modifiers
-
-    def _remap_modifier_bitmask(self, bitmask: int) -> int:
-        """Remap a modifier bitmask using the pre-computed remap array."""
-        result = 0
-        for child_bit in range(len(self._semantic_modifier_remap)):
-            if bitmask & (1 << child_bit):
-                our_bit = self._semantic_modifier_remap[child_bit]
-                result |= 1 << our_bit
-        return result
-
-    def _build_semantic_legend_remap(self, init_result: lsp.InitializeResult) -> None:
-        """Build remap arrays from child's legend to our legend.
-
-        If the child's legend matches ours exactly, the remap is identity.
-        """
-        from xonsh_lsp.server import SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES
-
-        caps = init_result.capabilities
-        provider = getattr(caps, 'semantic_tokens_provider', None)
-        if provider is None:
-            self._semantic_type_remap = []
-            self._semantic_modifier_remap = []
-            return
-
-        legend = provider.legend if hasattr(provider, 'legend') else None
-        if legend is None:
-            self._semantic_type_remap = []
-            self._semantic_modifier_remap = []
-            return
-
-        # Build type remap: child_index -> our_index
-        our_type_index = {name: i for i, name in enumerate(SEMANTIC_TOKEN_TYPES)}
-        self._semantic_type_remap = [
-            our_type_index.get(t, 0) for t in legend.token_types
-        ]
-
-        # Build modifier remap: child_bit -> our_bit
-        our_mod_index = {name: i for i, name in enumerate(SEMANTIC_TOKEN_MODIFIERS)}
-        self._semantic_modifier_remap = [
-            our_mod_index.get(m, 0) for m in legend.token_modifiers
-        ]
-
-    def _remap_workspace_symbol_uri(self, symbol: lsp.WorkspaceSymbol) -> None:
-        """Remap .py URIs back to original .xsh URIs in a workspace symbol."""
-        loc = symbol.location
-        if isinstance(loc, lsp.Location):
-            original_uri = self._uri_map.get(loc.uri, loc.uri)
-            if original_uri != loc.uri:
-                symbol.location = lsp.Location(
-                    uri=original_uri,
-                    range=loc.range,
-                )
-
-    def _normalize_locations(
-        self,
-        result: Any,
-        preprocess_result: Any,
-        path: str | None,
-    ) -> list[lsp.Location]:
-        """Normalize definition/reference results to a list of Locations.
-
-        Maps positions back from preprocessed to original coordinates for
-        locations in the same file, accounting for the preamble offset.
-        """
-        if result is None:
-            return []
-
-        uri = self._file_uri(path)
-        preamble = self._preamble_offset(uri)
-
-        locations: list[lsp.Location] = []
-        items = result if isinstance(result, list) else [result]
-
-        for item in items:
-            if isinstance(item, lsp.Location):
-                loc = item
-            elif isinstance(item, lsp.LocationLink):
-                loc = lsp.Location(
-                    uri=item.target_uri,
-                    range=item.target_range,
-                )
-            else:
-                continue
-
-            # Map positions back if this is the same file
-            if loc.uri == uri and preprocess_result is not None:
-                start_line, start_col = map_position_from_processed(
-                    preprocess_result,
-                    loc.range.start.line - preamble,
-                    loc.range.start.character,
-                )
-                end_line, end_col = map_position_from_processed(
-                    preprocess_result,
-                    loc.range.end.line - preamble,
-                    loc.range.end.character,
-                )
-                loc = lsp.Location(
-                    uri=loc.uri,
-                    range=lsp.Range(
-                        start=lsp.Position(line=start_line, character=start_col),
-                        end=lsp.Position(line=end_line, character=end_col),
-                    ),
-                )
-
-            locations.append(loc)
-
-        return locations
-
     def _handle_diagnostics(self, params: lsp.PublishDiagnosticsParams) -> None:
-        """Handle diagnostics published by the child LSP server.
-
-        Maps diagnostic positions back from preprocessed to original coordinates,
-        filters out diagnostics on masked (xonsh-only) lines, and forwards to
-        the callback.
-        """
+        """Forward diagnostics published by the child, mapped to the original doc."""
         if self._on_diagnostics is None:
             return
-
-        # Map .py URI back to original .xsh URI
-        original_uri = self._uri_map.get(params.uri, params.uri)
-        raw_diagnostics = params.diagnostics or []
-
-        state = self._sync_state.get(params.uri)
-        if state is None:
-            # No sync state — forward as-is (shouldn't normally happen)
-            self._on_diagnostics(original_uri, raw_diagnostics)
-            return
-
-        preamble = state.preamble_lines
-        pp = state.preprocess_result
-        masked = pp.masked_lines
-
-        adjusted: list[lsp.Diagnostic] = []
-        for diag in raw_diagnostics:
-            # Subtract preamble offset
-            start_line = diag.range.start.line - preamble
-            end_line = diag.range.end.line - preamble
-            if start_line < 0:
-                continue  # diagnostic is on a preamble stub line — skip
-
-            # Map from preprocessed coordinates back to original
-            orig_start_line, orig_start_col = map_position_from_processed(
-                pp, start_line, diag.range.start.character
-            )
-            orig_end_line, orig_end_col = map_position_from_processed(
-                pp, end_line, diag.range.end.character
-            )
-
-            # Skip diagnostics whose start line falls on a masked xonsh line
-            if orig_start_line in masked:
-                continue
-
-            adjusted.append(
-                lsp.Diagnostic(
-                    range=lsp.Range(
-                        start=lsp.Position(line=orig_start_line, character=orig_start_col),
-                        end=lsp.Position(line=orig_end_line, character=orig_end_col),
-                    ),
-                    message=diag.message,
-                    severity=diag.severity,
-                    code=diag.code,
-                    source=diag.source,
-                    related_information=diag.related_information,
-                    tags=diag.tags,
-                    code_description=diag.code_description,
-                    data=diag.data,
-                )
-            )
-
-        self._on_diagnostics(original_uri, adjusted)
-
-    def _handle_log_message(self, params: lsp.LogMessageParams) -> None:
-        """Forward window/logMessage from child to parent logger."""
-        level_map = {
-            lsp.MessageType.Error: logging.ERROR,
-            lsp.MessageType.Warning: logging.WARNING,
-            lsp.MessageType.Info: logging.INFO,
-            lsp.MessageType.Log: logging.DEBUG,
-            lsp.MessageType.Debug: logging.DEBUG,
-        }
-        level = level_map.get(params.type, logging.DEBUG)
-        logger.log(level, f"[backend] {params.message}")
-
-    async def _handle_progress_create(
-        self, params: lsp.WorkDoneProgressCreateParams
-    ) -> None:
-        """Forward window/workDoneProgress/create from child to editor."""
-        if self._server is None:
-            return
-        try:
-            token = params.token
-            logger.debug(f"PROXY: forwarding progress create: token={token}")
-            await self._server.work_done_progress.create_async(token)
-        except Exception as e:
-            logger.debug(f"PROXY: progress create forward failed: {e}")
-
-    def _handle_progress(self, params: lsp.ProgressParams) -> None:
-        """Forward $/progress notifications from child to editor."""
-        if self._server is None:
-            return
-        try:
-            token = params.token
-            value = params.value
-            logger.debug(f"PROXY: forwarding progress: token={token}")
-            progress = self._server.work_done_progress
-            if isinstance(value, lsp.WorkDoneProgressBegin):
-                progress.begin(token, value)
-            elif isinstance(value, lsp.WorkDoneProgressReport):
-                progress.report(token, value)
-            elif isinstance(value, lsp.WorkDoneProgressEnd):
-                progress.end(token, value)
-            else:
-                # Raw dict from JSON — forward as-is via low-level notify
-                self._server.protocol.notify(
-                    lsp.PROGRESS,
-                    lsp.ProgressParams(token=token, value=value),
-                )
-        except Exception as e:
-            logger.debug(f"PROXY: progress forward failed: {e}")
-
-    async def _handle_inlay_hint_refresh(self) -> None:
-        """Forward workspace/inlayHint/refresh from child to editor."""
-        if self._server is None:
-            return
-        try:
-            await self._server.send_request_async(lsp.WORKSPACE_INLAY_HINT_REFRESH, None)
-        except Exception as e:
-            logger.debug(f"PROXY: inlay hint refresh forward failed: {e}")
-
-    async def _handle_semantic_tokens_refresh(self) -> None:
-        """Forward workspace/semanticTokens/refresh from child to editor."""
-        if self._server is None:
-            return
-        try:
-            await self._server.send_request_async(lsp.WORKSPACE_SEMANTIC_TOKENS_REFRESH, None)
-        except Exception as e:
-            logger.debug(f"PROXY: semantic tokens refresh forward failed: {e}")
+        self._on_diagnostics(*self._documents.remap_diagnostics(params))
 
     async def _handle_configuration_request(
         self, params: lsp.ConfigurationParams
     ) -> list[Any]:
-        """Handle workspace/configuration requests from the child backend.
-
-        Forwards the request to the editor via the parent server. Falls back
-        to backendSettings if the editor doesn't respond.
-        """
-        result = None
-        # Try forwarding to the editor
-        if self._server is not None:
-            try:
-                sections = [i.section for i in params.items]
-                logger.debug(f"PROXY: forwarding config request to editor: {sections}")
-                result = await self._server.send_request_async(
-                    lsp.WORKSPACE_CONFIGURATION, params
-                )
-                logger.debug(f"PROXY: editor returned config: {result}")
-            except Exception as e:
-                logger.debug(f"PROXY: editor config request failed, using fallback: {e}")
-                result = None
-
-        # Fallback: resolve from backendSettings
-        if result is None or len(result) != len(params.items):
-            result = self._resolve_settings(params)
-
+        """Answer the child's workspace/configuration with shadow search paths added."""
+        result = await self._editor.configuration(params)
         return [
             self._inject_extra_paths(item.section or "", value)
             for item, value in zip(params.items, result)
         ]
-
-    def _resolve_settings(self, params: lsp.ConfigurationParams) -> list[Any]:
-        """Resolve configuration from backendSettings (fallback)."""
-        results = []
-        for item in params.items:
-            section = item.section or ""
-            value = self._backend_settings
-            if section:
-                for part in section.split("."):
-                    if isinstance(value, dict) and part in value:
-                        value = value[part]
-                    else:
-                        value = {}
-                        break
-            results.append(value)
-        return results
 
 
 # ---------------------------------------------------------------------------

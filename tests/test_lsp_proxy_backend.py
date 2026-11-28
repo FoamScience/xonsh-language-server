@@ -6,7 +6,8 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import AsyncMock, MagicMock
 
 from lsprotocol import types as lsp
-from xonsh_lsp.lsp_proxy_backend import LspProxyBackend, KNOWN_BACKENDS, _token_in_replacement
+from xonsh_lsp.lsp_proxy_backend import LspProxyBackend, KNOWN_BACKENDS
+from xonsh_lsp.proxy_semantic_tokens import _token_in_replacement
 
 
 def _test_path(name: str) -> str:
@@ -49,9 +50,9 @@ class TestLspProxyBackendInit:
         assert backend._command == ["pyright-langserver", "--stdio"]
         assert backend._client is None
         assert backend._on_diagnostics is None
-        assert backend._backend_settings == {}
-        assert backend._server is None
-        assert backend._doc_versions == {}
+        assert backend._editor.backend_settings == {}
+        assert backend._editor.server is None
+        assert backend._documents.doc_versions == {}
         assert not backend._started
 
     def test_init_with_settings(self):
@@ -62,7 +63,7 @@ class TestLspProxyBackendInit:
             on_diagnostics=on_diag,
             backend_settings=settings,
         )
-        assert backend._backend_settings == settings
+        assert backend._editor.backend_settings == settings
         assert backend._on_diagnostics is on_diag
 
 
@@ -150,13 +151,13 @@ class TestLspProxyBackendDocumentSync:
 
     def test_file_uri(self):
         backend = LspProxyBackend(command=["test"])
-        uri = backend._file_uri(_test_path("test.py"))
+        uri = backend._documents.file_uri(_test_path("test.py"))
         assert uri.startswith("file:///")
         assert "test.py" in uri
 
     def test_file_uri_none(self):
         backend = LspProxyBackend(command=["test"])
-        uri = backend._file_uri(None)
+        uri = backend._documents.file_uri(None)
         assert uri == "file:///untitled.py"
 
     def test_sync_document_first_open(self):
@@ -168,8 +169,8 @@ class TestLspProxyBackendDocumentSync:
         uri, processed = backend._sync_document("x = 1", _test_path("file.py"))
 
         backend._client.text_document_did_open.assert_called_once()
-        assert uri in backend._doc_versions
-        assert backend._doc_versions[uri] == 0
+        assert uri in backend._documents.doc_versions
+        assert backend._documents.doc_versions[uri] == 0
 
     def test_sync_document_subsequent_change(self):
         """Subsequent sync should send didChange."""
@@ -179,12 +180,12 @@ class TestLspProxyBackendDocumentSync:
 
         # First sync
         uri, _ = backend._sync_document("x = 1", _test_path("file.py"))
-        assert backend._doc_versions[uri] == 0
+        assert backend._documents.doc_versions[uri] == 0
 
         # Second sync
         backend._sync_document("x = 2", _test_path("file.py"))
         backend._client.text_document_did_change.assert_called_once()
-        assert backend._doc_versions[uri] == 1
+        assert backend._documents.doc_versions[uri] == 1
 
     def test_sync_document_preprocesses_xonsh(self):
         """Sync should preprocess xonsh syntax."""
@@ -327,7 +328,7 @@ class TestLspProxyBackendConfiguration:
             items=[lsp.ConfigurationItem(section="unknown.section")]
         )
 
-        results = backend._resolve_settings(params)
+        results = backend._editor.resolve_settings(params)
         assert len(results) == 1
         assert results[0] == {}
 
@@ -345,7 +346,7 @@ class TestLspProxyBackendProgress:
         backend = LspProxyBackend(command=["test"], server=mock_server)
 
         params = lsp.WorkDoneProgressCreateParams(token="pyright-index-1")
-        await backend._handle_progress_create(params)
+        await backend._editor.progress_create(params)
 
         mock_server.work_done_progress.create_async.assert_called_once_with(
             "pyright-index-1"
@@ -356,7 +357,7 @@ class TestLspProxyBackendProgress:
         """Test that progress create without server doesn't raise."""
         backend = LspProxyBackend(command=["test"])
         params = lsp.WorkDoneProgressCreateParams(token="test-token")
-        await backend._handle_progress_create(params)  # Should not raise
+        await backend._editor.progress_create(params)  # Should not raise
 
     def test_progress_begin_forwarded(self):
         """Test that WorkDoneProgressBegin is forwarded."""
@@ -372,7 +373,7 @@ class TestLspProxyBackendProgress:
             percentage=0,
         )
         params = lsp.ProgressParams(token="pyright-index-1", value=value)
-        backend._handle_progress(params)
+        backend._editor.progress(params)
 
         mock_progress.begin.assert_called_once_with("pyright-index-1", value)
 
@@ -390,7 +391,7 @@ class TestLspProxyBackendProgress:
             message="50% done",
         )
         params = lsp.ProgressParams(token="pyright-index-1", value=value)
-        backend._handle_progress(params)
+        backend._editor.progress(params)
 
         mock_progress.report.assert_called_once_with("pyright-index-1", value)
 
@@ -404,7 +405,7 @@ class TestLspProxyBackendProgress:
 
         value = lsp.WorkDoneProgressEnd(kind="end", message="Done")
         params = lsp.ProgressParams(token="pyright-index-1", value=value)
-        backend._handle_progress(params)
+        backend._editor.progress(params)
 
         mock_progress.end.assert_called_once_with("pyright-index-1", value)
 
@@ -413,7 +414,7 @@ class TestLspProxyBackendProgress:
         backend = LspProxyBackend(command=["test"])
         value = lsp.WorkDoneProgressBegin(title="Test", kind="begin")
         params = lsp.ProgressParams(token="test", value=value)
-        backend._handle_progress(params)  # Should not raise
+        backend._editor.progress(params)  # Should not raise
 
 
 class TestLspProxyBackendNormalizeLocations:
@@ -421,7 +422,7 @@ class TestLspProxyBackendNormalizeLocations:
 
     def test_normalize_none(self):
         backend = LspProxyBackend(command=["test"])
-        result = backend._normalize_locations(None, None, None)
+        result = backend._documents.normalize_locations(None, None, None)
         assert result == []
 
     def test_normalize_single_location(self):
@@ -433,7 +434,7 @@ class TestLspProxyBackendNormalizeLocations:
                 end=lsp.Position(line=0, character=5),
             ),
         )
-        result = backend._normalize_locations(loc, None, None)
+        result = backend._documents.normalize_locations(loc, None, None)
         assert len(result) == 1
 
     def test_normalize_location_list(self):
@@ -454,7 +455,7 @@ class TestLspProxyBackendNormalizeLocations:
                 ),
             ),
         ]
-        result = backend._normalize_locations(locs, None, None)
+        result = backend._documents.normalize_locations(locs, None, None)
         assert len(result) == 2
 
     def test_normalize_location_link(self):
@@ -470,7 +471,7 @@ class TestLspProxyBackendNormalizeLocations:
                 end=lsp.Position(line=0, character=5),
             ),
         )
-        result = backend._normalize_locations([link], None, None)
+        result = backend._documents.normalize_locations([link], None, None)
         assert len(result) == 1
         assert result[0].uri == "file:///target.py"
 
@@ -510,7 +511,7 @@ class TestLspProxyBackendPreamble:
 
     def test_preamble_offset_stored(self):
         """Sync state should record the preamble line count."""
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
 
         backend = LspProxyBackend(command=["test"])
         backend._client = MagicMock()
@@ -519,8 +520,8 @@ class TestLspProxyBackendPreamble:
         source = "x = $HOME"
         uri, _ = backend._sync_document(source, _test_path("file.xsh"))
 
-        assert uri in backend._sync_state
-        assert backend._sync_state[uri].preamble_lines == _XONSH_PREAMBLE_LINE_COUNT
+        assert uri in backend._documents.sync_state
+        assert backend._documents.sync_state[uri].preamble_lines == _XONSH_PREAMBLE_LINE_COUNT
 
     def test_preamble_offset_zero_for_pure_python(self):
         """Pure Python files should have zero preamble offset."""
@@ -531,7 +532,7 @@ class TestLspProxyBackendPreamble:
         source = "x = 1"
         uri, _ = backend._sync_document(source, _test_path("file.py"))
 
-        assert backend._sync_state[uri].preamble_lines == 0
+        assert backend._documents.sync_state[uri].preamble_lines == 0
 
     def test_preamble_added_for_path_literals(self):
         """Preamble should be added when path literals are present (no $ or subproc)."""
@@ -545,7 +546,7 @@ class TestLspProxyBackendPreamble:
         text = backend._client.text_document_did_open.call_args[0][0].text_document.text
         assert "__xonsh_Path__" in text
         assert "class __xonsh_Path__(" in text
-        assert backend._sync_state[uri].preamble_lines > 0
+        assert backend._documents.sync_state[uri].preamble_lines > 0
 
     def test_path_aliased_to_xonsh_path(self):
         """Path should be aliased to __xonsh_Path__ via import replacement."""
@@ -572,7 +573,7 @@ class TestLspProxyBackendPreamble:
         source = "import os\ncd /tmp\nx = 1"
         uri, _ = backend._sync_document(source, _test_path("file.xsh"))
 
-        state = backend._sync_state[uri]
+        state = backend._documents.sync_state[uri]
         assert 1 in state.preprocess_result.masked_lines  # cd /tmp
         assert 0 not in state.preprocess_result.masked_lines  # import os
 
@@ -582,8 +583,8 @@ class TestLspProxyBackendDiagnosticsMapping:
 
     def test_diagnostics_preamble_offset_subtracted(self):
         """Diagnostics positions should be adjusted for preamble lines."""
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
         from xonsh_lsp.preprocessing import preprocess_with_mapping
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
 
         callback = MagicMock()
         backend = LspProxyBackend(command=["test"], on_diagnostics=callback)
@@ -657,7 +658,7 @@ class TestLspProxyBackendDiagnosticsMapping:
         # Line 1 (cd /tmp) will be masked
         source = "import os\ncd /tmp\nx = 1"
         uri, _ = backend._sync_document(source, _test_path("file.xsh"))
-        preamble = backend._sync_state[uri].preamble_lines
+        preamble = backend._documents.sync_state[uri].preamble_lines
 
         # Diagnostic on masked line (cd /tmp)
         params = lsp.PublishDiagnosticsParams(
@@ -680,7 +681,7 @@ class TestLspProxyBackendDiagnosticsMapping:
 
     def test_diagnostics_preserves_severity_and_code(self):
         """Mapped diagnostics should preserve all fields."""
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
 
         callback = MagicMock()
         backend = LspProxyBackend(command=["test"], on_diagnostics=callback)
@@ -773,7 +774,7 @@ class TestLspProxyBackendInlayHints:
     @pytest.mark.asyncio
     async def test_preamble_offset_subtracted(self):
         """Hint positions should have preamble offset subtracted."""
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
 
         backend = self._make_backend()
 
@@ -782,7 +783,9 @@ class TestLspProxyBackendInlayHints:
 
         # Sync document to populate state
         backend._sync_document(source, _test_path("file.xsh"))
-        preamble = backend._preamble_offset(backend._file_uri(_test_path("file.xsh")))
+        preamble = backend._documents.preamble_offset(
+            backend._documents.file_uri(_test_path("file.xsh"))
+        )
         assert preamble == _XONSH_PREAMBLE_LINE_COUNT
 
         # Child returns hint on line preamble+1 (original line 1)
@@ -831,8 +834,8 @@ class TestLspProxyBackendInlayHints:
         # Line 1 (cd /tmp) will be masked
         source = "import os\ncd /tmp\nx = 1"
         backend._sync_document(source, _test_path("file.xsh"))
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
 
         # Child returns hint on masked line
         backend._client.text_document_inlay_hint_async = AsyncMock(
@@ -890,7 +893,7 @@ class TestLspProxyBackendInlayHintRefresh:
 
         backend = LspProxyBackend(command=["test"], server=mock_server)
 
-        await backend._handle_inlay_hint_refresh()
+        await backend._editor.inlay_hint_refresh()
 
         mock_server.send_request_async.assert_called_once_with(
             lsp.WORKSPACE_INLAY_HINT_REFRESH, None
@@ -900,7 +903,7 @@ class TestLspProxyBackendInlayHintRefresh:
     async def test_refresh_no_server(self):
         """Refresh without server should not raise."""
         backend = LspProxyBackend(command=["test"])
-        await backend._handle_inlay_hint_refresh()  # Should not raise
+        await backend._editor.inlay_hint_refresh()  # Should not raise
 
 
 class TestLspProxyBackendWorkspaceSymbolsNotStarted:
@@ -975,7 +978,7 @@ class TestLspProxyBackendWorkspaceSymbols:
         # Simulate a document sync that populates uri_map
         py_uri = Path(_test_path("file.py")).as_uri()
         xsh_uri = Path(_test_path("file.xsh")).as_uri()
-        backend._uri_map[py_uri] = xsh_uri
+        backend._documents.uri_map[py_uri] = xsh_uri
 
         child_symbols = [
             lsp.WorkspaceSymbol(
@@ -1014,7 +1017,7 @@ class TestLspProxyBackendWorkspaceSymbols:
 
         py_uri = Path(_test_path("file.py")).as_uri()
         xsh_uri = Path(_test_path("file.xsh")).as_uri()
-        backend._uri_map[py_uri] = xsh_uri
+        backend._documents.uri_map[py_uri] = xsh_uri
 
         child_results = [
             lsp.SymbolInformation(
@@ -1048,7 +1051,7 @@ class TestLspProxyBackendWorkspaceSymbols:
 
         py_uri = Path(_test_path("file.py")).as_uri()
         xsh_uri = Path(_test_path("file.xsh")).as_uri()
-        backend._uri_map[py_uri] = xsh_uri
+        backend._documents.uri_map[py_uri] = xsh_uri
 
         symbol = lsp.WorkspaceSymbol(
             name="MyClass",
@@ -1150,15 +1153,15 @@ class TestLspProxyBackendSemanticTokens:
     @pytest.mark.asyncio
     async def test_preamble_offset_subtracted(self):
         """Token positions should have preamble offset subtracted."""
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
         from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
 
         backend = self._make_backend()
 
         source = "x = $HOME\ny = 2"
         backend._sync_document(source, _test_path("file.xsh"))
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
         assert preamble == _XONSH_PREAMBLE_LINE_COUNT
 
         # Token on child line preamble+1, char=0, len=1
@@ -1215,8 +1218,8 @@ class TestLspProxyBackendSemanticTokens:
         # Line 1 (cd /tmp) will be masked
         source = "import os\ncd /tmp\nx = 1"
         backend._sync_document(source, _test_path("file.xsh"))
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
 
         # Token on masked line (preamble + 1)
         child_data = [preamble + 1, 0, 4, 0, 0]
@@ -1295,7 +1298,7 @@ class TestLspProxyBackendSemanticTokens:
         backend = self._make_backend()
 
         # Set up a remap where child type 0 maps to our type 5
-        backend._semantic_type_remap = [5, 2, 0]
+        backend._semantic_tokens.type_remap = [5, 2, 0]
 
         # Token with type=0 in child's legend
         child_data = [0, 0, 3, 0, 0]
@@ -1315,7 +1318,7 @@ class TestLspProxyBackendSemanticTokens:
         backend = self._make_backend()
 
         # Child bit 0 -> our bit 2, child bit 1 -> our bit 0
-        backend._semantic_modifier_remap = [2, 0]
+        backend._semantic_tokens.modifier_remap = [2, 0]
 
         # Token with modifier bitmask 0b01 (child bit 0 set)
         child_data = [0, 0, 3, 0, 1]
@@ -1335,7 +1338,7 @@ class TestLspProxyBackendSemanticTokens:
         backend = self._make_backend()
 
         # Child bit 0 -> our bit 2, child bit 1 -> our bit 0
-        backend._semantic_modifier_remap = [2, 0]
+        backend._semantic_tokens.modifier_remap = [2, 0]
 
         # Both bits set: 0b11 = 3
         child_data = [0, 0, 3, 0, 3]
@@ -1363,10 +1366,10 @@ class TestLspProxyBackendSemanticTokens:
         # "PATH" at col 14, len 6 — inside replacement
         # append at col 22, len 6 — outside replacement
         # '/tmp' at col 29, len 6 — outside replacement
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
         from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
         child_data = [
             preamble, 0, 13, 8, 0,     # __xonsh_env__ (in replacement)
             0, 14, 6, 9, 0,            # "PATH" (in replacement, delta=14)
@@ -1404,10 +1407,10 @@ class TestLspProxyBackendSemanticTokens:
         source = "x = $HOME + $PATH"
         backend._sync_document(source, _test_path("file.xsh"))
 
-        from xonsh_lsp.lsp_proxy_backend import _XONSH_PREAMBLE_LINE_COUNT
+        from xonsh_lsp.proxy_documents import _XONSH_PREAMBLE_LINE_COUNT
         from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
 
         # Child sends only replacement tokens (pyright might highlight __xonsh_env__)
         child_data = [
@@ -1442,9 +1445,9 @@ class TestLspProxyBackendSemanticTokens:
 
         source = "p'/etc/passwd'.read_text().find('root')"
         backend._sync_document(source, _test_path("file.xsh"))
-        uri = backend._file_uri(_test_path("file.xsh"))
-        preamble = backend._preamble_offset(uri)
-        pp = backend._sync_state[uri].preprocess_result
+        uri = backend._documents.file_uri(_test_path("file.xsh"))
+        preamble = backend._documents.preamble_offset(uri)
+        pp = backend._documents.sync_state[uri].preprocess_result
 
         # Verify no column shift: child sees Path( not __xonsh_Path__(
         text = backend._client.text_document_did_open.call_args[0][0].text_document.text
@@ -1579,7 +1582,7 @@ class TestLspProxyBackendSemanticTokensRefresh:
 
         backend = LspProxyBackend(command=["test"], server=mock_server)
 
-        await backend._handle_semantic_tokens_refresh()
+        await backend._editor.semantic_tokens_refresh()
 
         mock_server.send_request_async.assert_called_once_with(
             lsp.WORKSPACE_SEMANTIC_TOKENS_REFRESH, None
@@ -1589,7 +1592,7 @@ class TestLspProxyBackendSemanticTokensRefresh:
     async def test_refresh_no_server(self):
         """Refresh without server should not raise."""
         backend = LspProxyBackend(command=["test"])
-        await backend._handle_semantic_tokens_refresh()  # Should not raise
+        await backend._editor.semantic_tokens_refresh()  # Should not raise
 
 
 class TestLspProxyBackendSemanticLegendRemap:
@@ -1613,11 +1616,11 @@ class TestLspProxyBackendSemanticLegendRemap:
             ),
         )
 
-        backend._build_semantic_legend_remap(init_result)
+        backend._semantic_tokens.build_legend_remap(init_result)
 
         # Identity: each index maps to itself
-        assert backend._semantic_type_remap == list(range(len(SEMANTIC_TOKEN_TYPES)))
-        assert backend._semantic_modifier_remap == list(range(len(SEMANTIC_TOKEN_MODIFIERS)))
+        assert backend._semantic_tokens.type_remap == list(range(len(SEMANTIC_TOKEN_TYPES)))
+        assert backend._semantic_tokens.modifier_remap == list(range(len(SEMANTIC_TOKEN_MODIFIERS)))
 
     def test_subset_legend_remaps_correctly(self):
         """When child has a subset of types, they should map to correct indices."""
@@ -1638,12 +1641,12 @@ class TestLspProxyBackendSemanticLegendRemap:
             ),
         )
 
-        backend._build_semantic_legend_remap(init_result)
+        backend._semantic_tokens.build_legend_remap(init_result)
 
-        assert len(backend._semantic_type_remap) == 3
-        assert backend._semantic_type_remap[0] == SEMANTIC_TOKEN_TYPES.index("function")
-        assert backend._semantic_type_remap[1] == SEMANTIC_TOKEN_TYPES.index("variable")
-        assert backend._semantic_type_remap[2] == SEMANTIC_TOKEN_TYPES.index("class")
+        assert len(backend._semantic_tokens.type_remap) == 3
+        assert backend._semantic_tokens.type_remap[0] == SEMANTIC_TOKEN_TYPES.index("function")
+        assert backend._semantic_tokens.type_remap[1] == SEMANTIC_TOKEN_TYPES.index("variable")
+        assert backend._semantic_tokens.type_remap[2] == SEMANTIC_TOKEN_TYPES.index("class")
 
     def test_no_provider_gives_empty_arrays(self):
         """When child has no semantic tokens provider, remap arrays should be empty."""
@@ -1653,10 +1656,10 @@ class TestLspProxyBackendSemanticLegendRemap:
             capabilities=lsp.ServerCapabilities(),
         )
 
-        backend._build_semantic_legend_remap(init_result)
+        backend._semantic_tokens.build_legend_remap(init_result)
 
-        assert backend._semantic_type_remap == []
-        assert backend._semantic_modifier_remap == []
+        assert backend._semantic_tokens.type_remap == []
+        assert backend._semantic_tokens.modifier_remap == []
 
     def test_unknown_types_default_to_zero(self):
         """Unknown type names in child legend should default to index 0."""
@@ -1674,10 +1677,10 @@ class TestLspProxyBackendSemanticLegendRemap:
             ),
         )
 
-        backend._build_semantic_legend_remap(init_result)
+        backend._semantic_tokens.build_legend_remap(init_result)
 
-        assert backend._semantic_type_remap == [0]
-        assert backend._semantic_modifier_remap == [0]
+        assert backend._semantic_tokens.type_remap == [0]
+        assert backend._semantic_tokens.modifier_remap == [0]
 
 
 class TestTokenInReplacement:
@@ -1723,21 +1726,21 @@ class TestRemapWorkspaceEdit:
 
     @pytest.fixture
     def backend(self):
-        from xonsh_lsp.lsp_proxy_backend import _SyncState
         from xonsh_lsp.preprocessing import preprocess_with_mapping
+        from xonsh_lsp.proxy_documents import _SyncState
 
         backend = LspProxyBackend(["dummy-lsp"])
-        backend._sync_state["file:///a.py"] = _SyncState(
+        backend._documents.sync_state["file:///a.py"] = _SyncState(
             preprocess_result=preprocess_with_mapping("value = 1\nprint(value)\n"),
             preamble_lines=0,
         )
         # Second synced xonsh doc, child sees 2 preamble lines on top.
-        backend._sync_state["file:///b.py"] = _SyncState(
+        backend._documents.sync_state["file:///b.py"] = _SyncState(
             preprocess_result=preprocess_with_mapping("value = 2\n"),
             preamble_lines=2,
         )
-        backend._uri_map["file:///a.py"] = "file:///a.xsh"
-        backend._uri_map["file:///b.py"] = "file:///b.xsh"
+        backend._documents.uri_map["file:///a.py"] = "file:///a.xsh"
+        backend._documents.uri_map["file:///b.py"] = "file:///b.xsh"
         return backend
 
     def test_other_synced_doc_remapped_with_own_preamble(self, backend):
@@ -1748,7 +1751,7 @@ class TestRemapWorkspaceEdit:
                 "file:///b.py": [self._edit(2, 0, 5)],  # line 0 + its preamble of 2
             }
         )
-        result = backend._remap_workspace_edit(edit)
+        result = backend._documents.remap_workspace_edit(edit)
         assert result is not None
         assert set(result.changes) == {"file:///a.xsh", "file:///b.xsh"}
         b_edit = result.changes["file:///b.xsh"][0]
@@ -1759,7 +1762,7 @@ class TestRemapWorkspaceEdit:
         edit = lsp.WorkspaceEdit(
             changes={"file:///lib/helper.py": [self._edit(7, 4, 5)]}
         )
-        result = backend._remap_workspace_edit(edit)
+        result = backend._documents.remap_workspace_edit(edit)
         assert result is not None
         e = result.changes["file:///lib/helper.py"][0]
         assert (e.range.start.line, e.range.start.character) == (7, 4)
@@ -1772,7 +1775,7 @@ class TestRemapWorkspaceEdit:
                 "file:///b.py": [self._edit(0, 0, 5)],  # inside b's preamble
             }
         )
-        assert backend._remap_workspace_edit(edit) is None
+        assert backend._documents.remap_workspace_edit(edit) is None
 
     def test_document_changes_remapped(self, backend):
         edit = lsp.WorkspaceEdit(
@@ -1785,7 +1788,7 @@ class TestRemapWorkspaceEdit:
                 )
             ]
         )
-        result = backend._remap_workspace_edit(edit)
+        result = backend._documents.remap_workspace_edit(edit)
         assert result is not None
         e = result.changes["file:///b.xsh"][0]
         assert e.range.start.line == 0
@@ -1836,7 +1839,7 @@ class TestSiblingShadow:
         backend = self._backend(tmp_path)
         try:
             shadow_uri = (backend._shadow_dir / "m.py").as_uri()
-            assert backend._uri_map[shadow_uri] == real.as_uri()
+            assert backend._documents.uri_map[shadow_uri] == real.as_uri()
         finally:
             import shutil
 
@@ -1967,7 +1970,7 @@ class TestShadowWatchedFiles:
             assert shadow.exists()
             backend.remove_shadow(str(real))
             assert not shadow.exists()
-            assert shadow.as_uri() not in backend._uri_map
+            assert shadow.as_uri() not in backend._documents.uri_map
             event = backend._client.workspace_did_change_watched_files.call_args.args[
                 0
             ].changes[0]
