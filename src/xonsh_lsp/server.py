@@ -21,6 +21,7 @@ from xonsh_lsp.completions import XonshCompletionProvider
 from xonsh_lsp.diagnostics import XonshDiagnosticsProvider
 from xonsh_lsp.hover import XonshHoverProvider
 from xonsh_lsp.definition import XonshDefinitionProvider
+from xonsh_lsp.folding import get_folding_ranges
 from xonsh_lsp.parser import XonshParser, ParseResult
 
 if TYPE_CHECKING:
@@ -695,7 +696,7 @@ async def folding_range(params: lsp.FoldingRangeParams) -> list[lsp.FoldingRange
     if parse_result is None:
         return None
 
-    raw_ranges = server.parser.get_folding_ranges(parse_result)
+    raw_ranges = get_folding_ranges(parse_result)
 
     kind_map = {
         "comment": lsp.FoldingRangeKind.Comment,
