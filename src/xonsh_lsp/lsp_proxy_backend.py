@@ -137,6 +137,86 @@ def _token_in_replacement(
     return False
 
 
+def _decode_semantic_tokens(data: list[int]) -> list[tuple[int, int, int, int, int]]:
+    """Decode delta-encoded groups of 5 into absolute positions.
+
+    Format: [deltaLine, deltaStartChar, length, tokenType, tokenModifiers, ...]
+    """
+    absolute_tokens: list[tuple[int, int, int, int, int]] = []
+    current_line = 0
+    current_char = 0
+    for i in range(0, len(data), 5):
+        delta_line = data[i]
+        delta_char = data[i + 1]
+        length = data[i + 2]
+        token_type = data[i + 3]
+        token_modifiers = data[i + 4]
+
+        if delta_line > 0:
+            current_line += delta_line
+            current_char = delta_char
+        else:
+            current_char += delta_char
+
+        absolute_tokens.append(
+            (current_line, current_char, length, token_type, token_modifiers)
+        )
+    return absolute_tokens
+
+
+def _encode_semantic_tokens(tokens: list[tuple[int, int, int, int, int]]) -> list[int]:
+    """Re-encode sorted absolute tokens to delta format."""
+    encoded: list[int] = []
+    prev_line = 0
+    prev_char = 0
+    for line, char, length, token_type, token_modifiers in tokens:
+        delta_line = line - prev_line
+        if delta_line > 0:
+            delta_char = char
+        else:
+            delta_char = char - prev_char
+
+        encoded.extend([delta_line, delta_char, length, token_type, token_modifiers])
+        prev_line = line
+        prev_char = char
+    return encoded
+
+
+def _original_line_of(pp: PreprocessResult, pre_line: int) -> int | None:
+    """Map preprocessed line to original line, accounting for added import lines.
+
+    Returns None for lines that are themselves added import lines.
+    """
+    if pp.added_lines_before <= 0:
+        return pre_line
+    if pre_line >= pp.added_line_position + pp.added_lines_before:
+        return pre_line - pp.added_lines_before
+    if pre_line >= pp.added_line_position:
+        return None
+    return pre_line
+
+
+def _xonsh_replacement_tokens(
+    pp: PreprocessResult,
+) -> list[tuple[int, int, int, int, int]]:
+    """Synthetic tokens for single-line xonsh replacement regions."""
+    from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
+
+    tokens: list[tuple[int, int, int, int, int]] = []
+    for rr_start_line, rr_start_col, rr_end_line, rr_end_col, rr_type in pp.replacement_regions:
+        if rr_start_line != rr_end_line:
+            continue  # skip multi-line replacements
+        if rr_start_line in pp.masked_lines:
+            continue
+        token_type_name = _XONSH_SEMANTIC_TOKEN_TYPES.get(rr_type)
+        if token_type_name and token_type_name in SEMANTIC_TOKEN_TYPES:
+            type_idx = SEMANTIC_TOKEN_TYPES.index(token_type_name)
+            tokens.append(
+                (rr_start_line, rr_start_col, rr_end_col - rr_start_col, type_idx, 0)
+            )
+    return tokens
+
+
 class LspProxyBackend:
     """Python analysis backend that delegates to a child LSP server.
 
@@ -1197,122 +1277,78 @@ class LspProxyBackend:
         if not data:
             return lsp.SemanticTokens(data=[])
 
-        preamble = state.preamble_lines
-        pp = state.preprocess_result
-        masked = pp.masked_lines
-
-        # Decode delta-encoded groups of 5 into absolute positions
-        # Format: [deltaLine, deltaStartChar, length, tokenType, tokenModifiers, ...]
-        absolute_tokens: list[tuple[int, int, int, int, int]] = []
-        current_line = 0
-        current_char = 0
-        for i in range(0, len(data), 5):
-            delta_line = data[i]
-            delta_char = data[i + 1]
-            length = data[i + 2]
-            token_type = data[i + 3]
-            token_modifiers = data[i + 4]
-
-            if delta_line > 0:
-                current_line += delta_line
-                current_char = delta_char
-            else:
-                current_char += delta_char
-
-            absolute_tokens.append(
-                (current_line, current_char, length, token_type, token_modifiers)
-            )
-
         # Pass 1: remap non-replacement tokens from child
         remapped: list[tuple[int, int, int, int, int]] = []
-        for abs_line, abs_char, length, token_type, token_modifiers in absolute_tokens:
-            # Subtract preamble
-            pre_line = abs_line - preamble
-            if pre_line < 0:
-                continue  # token is in preamble — skip
-
-            # Map preprocessed line → original line (accounting for added import lines)
-            orig_line = pre_line
-            if pp.added_lines_before > 0:
-                if pre_line >= pp.added_line_position + pp.added_lines_before:
-                    orig_line = pre_line - pp.added_lines_before
-                elif pre_line >= pp.added_line_position:
-                    continue  # token on added import line — skip
-
-            # Get line mapping for column remapping
-            mapping = (
-                pp.line_mappings[orig_line]
-                if orig_line < len(pp.line_mappings)
-                else []
-            )
-
-            # Skip tokens that fall within a replacement region (e.g.
-            # __xonsh_env__["PATH"] replacing $PATH) — handled by pass 2.
-            if _token_in_replacement(mapping, abs_char, abs_char + length):
-                continue
-
-            # Map start and end positions back from preprocessed coordinates
-            orig_line, orig_char = map_position_from_processed(
-                pp, pre_line, abs_char
-            )
-            _, orig_end_char = map_position_from_processed(
-                pp, pre_line, abs_char + length
-            )
-
-            # Recompute length in original coordinates
-            orig_length = orig_end_char - orig_char
-            if orig_length <= 0:
-                continue  # token collapsed
-
-            # Filter masked lines
-            if orig_line in masked:
-                continue
-
-            # Remap token type and modifiers via legend remap arrays
-            if self._semantic_type_remap and token_type < len(self._semantic_type_remap):
-                token_type = self._semantic_type_remap[token_type]
-
-            if self._semantic_modifier_remap and token_modifiers != 0:
-                token_modifiers = self._remap_modifier_bitmask(token_modifiers)
-
-            remapped.append((orig_line, orig_char, orig_length, token_type, token_modifiers))
+        for token in _decode_semantic_tokens(data):
+            remapped_token = self._remap_child_token(token, state)
+            if remapped_token is not None:
+                remapped.append(remapped_token)
 
         # Pass 2: emit synthetic tokens for xonsh replacement regions
-        from xonsh_lsp.server import SEMANTIC_TOKEN_TYPES
-        for rr_start_line, rr_start_col, rr_end_line, rr_end_col, rr_type in pp.replacement_regions:
-            if rr_start_line != rr_end_line:
-                continue  # skip multi-line replacements
-            if rr_start_line in masked:
-                continue
-            token_type_name = _XONSH_SEMANTIC_TOKEN_TYPES.get(rr_type)
-            if token_type_name and token_type_name in SEMANTIC_TOKEN_TYPES:
-                type_idx = SEMANTIC_TOKEN_TYPES.index(token_type_name)
-                remapped.append(
-                    (rr_start_line, rr_start_col, rr_end_col - rr_start_col, type_idx, 0)
-                )
+        remapped.extend(_xonsh_replacement_tokens(state.preprocess_result))
 
         # Sort by (line, char) for proper delta encoding
         remapped.sort(key=lambda t: (t[0], t[1]))
 
-        if not remapped:
-            return lsp.SemanticTokens(data=[])
+        return lsp.SemanticTokens(data=_encode_semantic_tokens(remapped))
 
-        # Re-encode to delta format
-        encoded: list[int] = []
-        prev_line = 0
-        prev_char = 0
-        for line, char, length, token_type, token_modifiers in remapped:
-            delta_line = line - prev_line
-            if delta_line > 0:
-                delta_char = char
-            else:
-                delta_char = char - prev_char
+    def _remap_child_token(
+        self, token: tuple[int, int, int, int, int], state: _SyncState
+    ) -> tuple[int, int, int, int, int] | None:
+        """Map one absolute child token to original coordinates, or None to drop it."""
+        abs_line, abs_char, length, token_type, token_modifiers = token
+        pp = state.preprocess_result
 
-            encoded.extend([delta_line, delta_char, length, token_type, token_modifiers])
-            prev_line = line
-            prev_char = char
+        # Subtract preamble
+        pre_line = abs_line - state.preamble_lines
+        if pre_line < 0:
+            return None  # token is in preamble — skip
 
-        return lsp.SemanticTokens(data=encoded)
+        orig_line = _original_line_of(pp, pre_line)
+        if orig_line is None:
+            return None  # token on added import line — skip
+
+        # Get line mapping for column remapping
+        mapping = (
+            pp.line_mappings[orig_line]
+            if orig_line < len(pp.line_mappings)
+            else []
+        )
+
+        # Skip tokens that fall within a replacement region (e.g.
+        # __xonsh_env__["PATH"] replacing $PATH) — handled by pass 2.
+        if _token_in_replacement(mapping, abs_char, abs_char + length):
+            return None
+
+        # Map start and end positions back from preprocessed coordinates
+        orig_line, orig_char = map_position_from_processed(
+            pp, pre_line, abs_char
+        )
+        _, orig_end_char = map_position_from_processed(
+            pp, pre_line, abs_char + length
+        )
+
+        # Recompute length in original coordinates
+        orig_length = orig_end_char - orig_char
+        if orig_length <= 0:
+            return None  # token collapsed
+
+        # Filter masked lines
+        if orig_line in pp.masked_lines:
+            return None
+
+        token_type, token_modifiers = self._remap_token_legend(token_type, token_modifiers)
+        return (orig_line, orig_char, orig_length, token_type, token_modifiers)
+
+    def _remap_token_legend(self, token_type: int, token_modifiers: int) -> tuple[int, int]:
+        """Remap token type and modifiers via legend remap arrays."""
+        if self._semantic_type_remap and token_type < len(self._semantic_type_remap):
+            token_type = self._semantic_type_remap[token_type]
+
+        if self._semantic_modifier_remap and token_modifiers != 0:
+            token_modifiers = self._remap_modifier_bitmask(token_modifiers)
+
+        return token_type, token_modifiers
 
     def _remap_modifier_bitmask(self, bitmask: int) -> int:
         """Remap a modifier bitmask using the pre-computed remap array."""
