@@ -224,23 +224,24 @@ class TestDidSave:
         mock_server.text_document_publish_diagnostics.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_opened_non_xonsh_document_is_ignored(self, mock_server):
-        uri = "file:///test/file.lua"
-        mock_server.workspace.text_documents[uri] = SimpleNamespace(language_id="lua")
+    async def test_unopened_xsh_save_still_refreshes_shadow(self, mock_server):
+        mock_server.python_backend = MagicMock()
+        mock_server.get_document.return_value = SimpleNamespace(path="/test/lib.xsh")
 
         await server_module.did_save(
-            lsp.DidSaveTextDocumentParams(text_document=lsp.TextDocumentIdentifier(uri=uri))
+            lsp.DidSaveTextDocumentParams(
+                text_document=lsp.TextDocumentIdentifier(uri="file:///test/lib.xsh")
+            )
         )
 
+        mock_server.python_backend.refresh_shadow.assert_called_once_with("/test/lib.xsh")
         mock_server.diagnostics_provider.get_diagnostics.assert_not_awaited()
-        mock_server.text_document_publish_diagnostics.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_opened_xonsh_document_is_diagnosed(self, mock_server):
-        uri = "file:///test/file%20name.xsh"
-        mock_server.workspace.text_documents["file:///test/file name.xsh"] = SimpleNamespace(
-            language_id="xonsh"
-        )
+    @pytest.mark.parametrize("language_id", ["xonsh", "python"])
+    async def test_opened_document_is_diagnosed(self, mock_server, language_id):
+        uri = "file:///c%3A/test/file%20name.xsh"
+        mock_server.workspace.text_documents[uri] = SimpleNamespace(language_id=language_id)
 
         await server_module.did_save(
             lsp.DidSaveTextDocumentParams(text_document=lsp.TextDocumentIdentifier(uri=uri))
