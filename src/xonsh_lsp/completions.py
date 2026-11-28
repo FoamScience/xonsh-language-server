@@ -28,6 +28,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _text_before_cursor(source: str, line: int, col: int) -> str:
+    # Get current line text
+    lines = source.splitlines()
+    current_line = lines[line] if line < len(lines) else ""
+
+    # Get text before cursor
+    return current_line[:col] if col <= len(current_line) else current_line
+
+
+def _extend(
+    items: list[lsp.CompletionItem], new_items: list[lsp.CompletionItem], kind: str
+) -> None:
+    logger.debug(f"Added {len(new_items)} {kind} completions")
+    items.extend(new_items)
+
+
 class XonshCompletionProvider:
     """Provides completions for xonsh files."""
 
@@ -51,15 +67,7 @@ class XonshCompletionProvider:
 
         logger.debug(f"Completion requested at line {line}, col {col}")
 
-        # Get current line text
-        lines = source.splitlines()
-        if line >= len(lines):
-            current_line = ""
-        else:
-            current_line = lines[line]
-
-        # Get text before cursor
-        text_before = current_line[:col] if col <= len(current_line) else current_line
+        text_before = _text_before_cursor(source, line, col)
         logger.debug(f"Text before cursor: '{text_before}'")
 
         items: list[lsp.CompletionItem] = []
@@ -68,55 +76,70 @@ class XonshCompletionProvider:
         trigger_char = params.context.trigger_character if params.context else None
         logger.debug(f"Trigger character: {trigger_char}")
 
-        # Environment variable completions
-        if trigger_char == "$" or "$" in text_before:
-            env_items = self._get_env_completions(text_before)
-            logger.debug(f"Added {len(env_items)} env completions")
-            items.extend(env_items)
-
-        # Environment variable method completions ($PATH.append, etc.)
-        if "." in text_before and "$" in text_before:
-            env_method_items = self._get_env_var_method_completions(text_before)
-            logger.debug(f"Added {len(env_method_items)} env method completions")
-            items.extend(env_method_items)
-
-        # Path completions
-        if trigger_char == "/" or self._is_path_context(text_before):
-            path_items = self._get_path_completions(text_before)
-            logger.debug(f"Added {len(path_items)} path completions")
-            items.extend(path_items)
-
-        # Glob completions
-        if trigger_char == "`":
-            glob_items = self._get_glob_completions()
-            logger.debug(f"Added {len(glob_items)} glob completions")
-            items.extend(glob_items)
+        self._add_trigger_completions(items, text_before, trigger_char)
 
         # Python evaluation completions
         if trigger_char == "@" or "@(" in text_before:
-            py_eval_items = await self._get_python_eval_completions(source, line, col)
-            logger.debug(f"Added {len(py_eval_items)} python eval completions")
-            items.extend(py_eval_items)
+            _extend(
+                items,
+                await self._get_python_eval_completions(source, line, col),
+                "python eval",
+            )
 
         # @ object completions (@.env, @.imp, etc.)
         if "@." in text_before:
-            at_obj_items = self._get_at_object_completions(text_before)
-            logger.debug(f"Added {len(at_obj_items)} @ object completions")
-            items.extend(at_obj_items)
-
-            imp_attr_items = await self._get_imp_attribute_completions(
-                text_before, doc.path
+            _extend(items, self._get_at_object_completions(text_before), "@ object")
+            _extend(
+                items,
+                await self._get_imp_attribute_completions(text_before, doc.path),
+                "@.imp attribute",
             )
-            logger.debug(f"Added {len(imp_attr_items)} @.imp attribute completions")
-            items.extend(imp_attr_items)
 
         # Xontrib completions
         if "xontrib" in text_before.lower():
-            xontrib_items = self._get_xontrib_completions(text_before)
-            logger.debug(f"Added {len(xontrib_items)} xontrib completions")
-            items.extend(xontrib_items)
+            _extend(items, self._get_xontrib_completions(text_before), "xontrib")
 
-        # Check if we're in subprocess context
+        if self._is_in_subprocess_context(uri, line, col):
+            # Subprocess command completions
+            _extend(items, self._get_command_completions(text_before), "command")
+        else:
+            # Python completions
+            _extend(
+                items,
+                await self.server.python_delegate.get_completions(
+                    source, line, col, doc.path
+                ),
+                "python",
+            )
+
+        # Always add xonsh builtins
+        _extend(items, self._get_xonsh_builtin_completions(text_before), "xonsh builtin")
+
+        logger.debug(f"Returning {len(items)} total completions")
+        return lsp.CompletionList(is_incomplete=False, items=items)
+
+    def _add_trigger_completions(
+        self, items: list[lsp.CompletionItem], text_before: str, trigger_char: str | None
+    ) -> None:
+        """Add env, path and glob completions triggered by the text before the cursor."""
+        # Environment variable completions
+        if trigger_char == "$" or "$" in text_before:
+            _extend(items, self._get_env_completions(text_before), "env")
+
+        # Environment variable method completions ($PATH.append, etc.)
+        if "." in text_before and "$" in text_before:
+            _extend(items, self._get_env_var_method_completions(text_before), "env method")
+
+        # Path completions
+        if trigger_char == "/" or self._is_path_context(text_before):
+            _extend(items, self._get_path_completions(text_before), "path")
+
+        # Glob completions
+        if trigger_char == "`":
+            _extend(items, self._get_glob_completions(), "glob")
+
+    def _is_in_subprocess_context(self, uri: str, line: int, col: int) -> bool:
+        """Check if the position is in a subprocess context."""
         parse_result = self.server.parse_document(uri)
         in_subprocess = False
         if parse_result and parse_result.tree:
@@ -124,27 +147,7 @@ class XonshCompletionProvider:
                 parse_result.tree, line, col
             )
         logger.debug(f"In subprocess context: {in_subprocess}")
-
-        if in_subprocess:
-            # Subprocess command completions
-            cmd_items = self._get_command_completions(text_before)
-            logger.debug(f"Added {len(cmd_items)} command completions")
-            items.extend(cmd_items)
-        else:
-            # Python completions
-            python_completions = await self.server.python_delegate.get_completions(
-                source, line, col, doc.path
-            )
-            logger.debug(f"Added {len(python_completions)} python completions")
-            items.extend(python_completions)
-
-        # Always add xonsh builtins
-        builtin_items = self._get_xonsh_builtin_completions(text_before)
-        logger.debug(f"Added {len(builtin_items)} xonsh builtin completions")
-        items.extend(builtin_items)
-
-        logger.debug(f"Returning {len(items)} total completions")
-        return lsp.CompletionList(is_incomplete=False, items=items)
+        return in_subprocess
 
     def resolve_completion(self, item: lsp.CompletionItem) -> lsp.CompletionItem:
         """Resolve additional completion item details."""
@@ -313,8 +316,24 @@ class XonshCompletionProvider:
 
     def _get_path_completions(self, text_before: str) -> list[lsp.CompletionItem]:
         """Get file path completions."""
-        items = []
+        directory, prefix = self._split_path_text(text_before)
 
+        # List directory contents
+        try:
+            entries = os.listdir(directory)
+        except (PermissionError, OSError):
+            return []
+
+        return [
+            self._path_completion_item(directory, entry)
+            for entry in entries
+            if (prefix.startswith(".") or not entry.startswith("."))
+            and prefix.lower() in entry.lower()
+        ]
+
+    @staticmethod
+    def _split_path_text(text_before: str) -> tuple[str, str]:
+        """Split the path being typed into (directory, basename prefix)."""
         # Extract path from text
         path_start = max(
             text_before.rfind(" "),
@@ -333,39 +352,23 @@ class XonshCompletionProvider:
 
         # Get directory and prefix
         if os.path.isdir(expanded):
-            directory = expanded
-            prefix = ""
-        else:
-            directory = os.path.dirname(expanded) or "."
-            prefix = os.path.basename(expanded)
+            return expanded, ""
+        return os.path.dirname(expanded) or ".", os.path.basename(expanded)
 
-        # List directory contents
-        try:
-            for entry in os.listdir(directory):
-                if entry.startswith(".") and not prefix.startswith("."):
-                    continue
-
-                if prefix.lower() in entry.lower():
-                    full_path = os.path.join(directory, entry)
-                    is_dir = os.path.isdir(full_path)
-
-                    items.append(
-                        lsp.CompletionItem(
-                            label=entry + ("/" if is_dir else ""),
-                            kind=(
-                                lsp.CompletionItemKind.Folder
-                                if is_dir
-                                else lsp.CompletionItemKind.File
-                            ),
-                            detail="directory" if is_dir else "file",
-                            insert_text=entry + ("/" if is_dir else ""),
-                            sort_text=f"{'0' if is_dir else '1'}_{entry}",
-                        )
-                    )
-        except (PermissionError, OSError):
-            pass
-
-        return items
+    @staticmethod
+    def _path_completion_item(directory: str, entry: str) -> lsp.CompletionItem:
+        is_dir = os.path.isdir(os.path.join(directory, entry))
+        return lsp.CompletionItem(
+            label=entry + ("/" if is_dir else ""),
+            kind=(
+                lsp.CompletionItemKind.Folder
+                if is_dir
+                else lsp.CompletionItemKind.File
+            ),
+            detail="directory" if is_dir else "file",
+            insert_text=entry + ("/" if is_dir else ""),
+            sort_text=f"{'0' if is_dir else '1'}_{entry}",
+        )
 
     def _get_glob_completions(self) -> list[lsp.CompletionItem]:
         """Get glob pattern completions."""
