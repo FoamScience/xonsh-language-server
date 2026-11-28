@@ -87,6 +87,66 @@ _CAPTURE_INFO: dict[str, tuple[int, int, int]] = {
     if t in _TYPE_INDEX
 }
 
+_Token = tuple[int, int, int, int, int]
+
+
+def _best_capture_per_range(
+    captures: dict[str, list[Node]],
+) -> dict[tuple[int, int], tuple[int, Node, int, int]]:
+    # For each node range, keep the highest-priority capture only.
+    best_per_range: dict[tuple[int, int], tuple[int, Node, int, int]] = {}
+    for capture_name, nodes in captures.items():
+        info = _CAPTURE_INFO.get(capture_name)
+        if info is None:
+            continue
+        priority, type_idx, mod_bits = info
+        for node in nodes:
+            key = (node.start_byte, node.end_byte)
+            existing = best_per_range.get(key)
+            if existing is None or priority < existing[0]:
+                best_per_range[key] = (priority, node, type_idx, mod_bits)
+    return best_per_range
+
+
+def _single_line_tokens(
+    best_per_range: dict[tuple[int, int], tuple[int, Node, int, int]],
+) -> list[_Token]:
+    tokens: list[_Token] = []
+    for _, node, type_idx, mod_bits in best_per_range.values():
+        row, col = node.start_point
+        end_row, end_col = node.end_point
+        if row != end_row:
+            continue
+        length = end_col - col
+        if length <= 0:
+            continue
+        tokens.append((row, col, length, type_idx, mod_bits))
+    return tokens
+
+
+def _drop_nested_tokens(tokens: list[_Token]) -> list[_Token]:
+    # Drop tokens nested inside the previous one (e.g. string_content inside
+    # string — highlights.scm captures both, but we want a single outer span).
+    deduped: list[_Token] = []
+    for tok in tokens:
+        if deduped:
+            prev = deduped[-1]
+            if tok[0] == prev[0] and tok[1] < prev[1] + prev[2]:
+                continue
+        deduped.append(tok)
+    return deduped
+
+
+def _encode_tokens(tokens: list[_Token]) -> list[int]:
+    data: list[int] = []
+    prev_line = prev_col = 0
+    for line, col, length, type_idx, mod_bits in tokens:
+        delta_line = line - prev_line
+        delta_col = col if delta_line else col - prev_col
+        data.extend([delta_line, delta_col, length, type_idx, mod_bits])
+        prev_line, prev_col = line, col
+    return data
+
 
 @dataclass
 class NodeInfo:
@@ -215,51 +275,9 @@ class XonshParser:
             cursor.set_point_range((range.start.line, 0), (range.end.line + 1, 0))
         captures: dict[str, list[Node]] = cursor.captures(parse_result.tree.root_node)
 
-        # For each node range, keep the highest-priority capture only.
-        best_per_range: dict[tuple[int, int], tuple[int, Node, int, int]] = {}
-        for capture_name, nodes in captures.items():
-            info = _CAPTURE_INFO.get(capture_name)
-            if info is None:
-                continue
-            priority, type_idx, mod_bits = info
-            for node in nodes:
-                key = (node.start_byte, node.end_byte)
-                existing = best_per_range.get(key)
-                if existing is None or priority < existing[0]:
-                    best_per_range[key] = (priority, node, type_idx, mod_bits)
-
-        tokens: list[tuple[int, int, int, int, int]] = []
-        for _, node, type_idx, mod_bits in best_per_range.values():
-            row, col = node.start_point
-            end_row, end_col = node.end_point
-            if row != end_row:
-                continue
-            length = end_col - col
-            if length <= 0:
-                continue
-            tokens.append((row, col, length, type_idx, mod_bits))
-
+        tokens = _single_line_tokens(_best_capture_per_range(captures))
         tokens.sort(key=lambda t: (t[0], t[1]))
-
-        # Drop tokens nested inside the previous one (e.g. string_content inside
-        # string — highlights.scm captures both, but we want a single outer span).
-        deduped: list[tuple[int, int, int, int, int]] = []
-        for tok in tokens:
-            if deduped:
-                prev = deduped[-1]
-                if tok[0] == prev[0] and tok[1] < prev[1] + prev[2]:
-                    continue
-            deduped.append(tok)
-
-        data: list[int] = []
-        prev_line = prev_col = 0
-        for line, col, length, type_idx, mod_bits in deduped:
-            delta_line = line - prev_line
-            delta_col = col if delta_line else col - prev_col
-            data.extend([delta_line, delta_col, length, type_idx, mod_bits])
-            prev_line, prev_col = line, col
-
-        return lsp.SemanticTokens(data=data)
+        return lsp.SemanticTokens(data=_encode_tokens(_drop_nested_tokens(tokens)))
 
     @staticmethod
     def _node_text(node: Node) -> str:
