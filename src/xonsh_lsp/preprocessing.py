@@ -65,15 +65,6 @@ _MASKABLE_TYPES = {
     "xontrib_statement",
 }
 
-# Transparent wrapper types — descend into children
-_TRANSPARENT_TYPES = {
-    "xonsh_expression",
-    "xonsh_statement",
-    "env_assignment",
-    "env_deletion",
-}
-
-
 # ---------------------------------------------------------------------------
 # Replacement computation
 # ---------------------------------------------------------------------------
@@ -302,6 +293,118 @@ def preprocess_source(source: str) -> str:
     return preprocess_with_mapping(source).source
 
 
+def _env_assignment_name(node) -> str | None:
+    # env_assignment -> env_variable ($ + identifier) + '=' + rhs
+    for child in node.children:
+        if child.type != "env_variable":
+            continue
+        for sub in child.children:
+            if sub.type == "identifier":
+                return sub.text.decode("utf-8", errors="replace")
+    return None
+
+
+@dataclass
+class _NodeCollector:
+    """Walks a tree-sitter tree and collects xonsh replacements and masked lines."""
+
+    source_bytes: bytes
+    # (start_byte, end_byte, replacement)
+    replacements: list[tuple[int, int, str]] = field(default_factory=list)
+    # (start_line, start_col, end_line, end_col, node_type)
+    replacement_regions: list[tuple[int, int, int, int, str]] = field(default_factory=list)
+    masked_lines: set[int] = field(default_factory=set)
+    xonsh_lines: set[int] = field(default_factory=set)
+    user_env_vars: set[str] = field(default_factory=set)
+
+    def visit(self, node) -> None:
+        if node.type == "env_assignment":
+            name = _env_assignment_name(node)
+            if name is not None:
+                self.user_env_vars.add(name)
+        if node.type in _REPLACEABLE_TYPES:
+            self._replace(node)
+            return  # don't descend into replaced nodes
+        if node.type in _MASKABLE_TYPES:
+            self._mask(node)
+            return
+        # Wrappers such as env_assignment descend into their children too
+        for child in node.children:
+            self.visit(child)
+
+    def _replace(self, node) -> None:
+        repl = _compute_replacement(node, self.source_bytes)
+        self.replacements.append((node.start_byte, node.end_byte, repl))
+        # Store region for synthetic semantic tokens
+        self.replacement_regions.append((
+            node.start_point[0],   # start_line
+            node.start_point[1],   # start_col
+            node.end_point[0],     # end_line
+            node.end_point[1],     # end_col
+            node.type,
+        ))
+        self.xonsh_lines.update(range(node.start_point[0], node.end_point[0] + 1))
+
+    def _mask(self, node) -> None:
+        lines = range(node.start_point[0], node.end_point[0] + 1)
+        self.masked_lines.update(lines)
+        self.xonsh_lines.update(lines)
+
+
+def _apply_replacements(source_bytes: bytes, replacements: list[tuple[int, int, str]]) -> str:
+    # Apply byte-range replacements end→start to preserve earlier offsets
+    buf = bytearray(source_bytes)
+    for start, end, repl in sorted(replacements, reverse=True, key=lambda r: r[0]):
+        buf[start:end] = repl.encode("utf-8")
+    return buf.decode("utf-8")
+
+
+def _apply_masking(result: str, source: str, masked_lines: set[int]) -> str:
+    lines = result.split("\n")
+    orig_lines = source.split("\n")
+    for ln in masked_lines:
+        if ln < len(lines) and ln < len(orig_lines):
+            orig = orig_lines[ln]
+            indent = len(orig) - len(orig.lstrip()) if orig.strip() else 0
+            lines[ln] = " " * indent + "pass"
+    return "\n".join(lines)
+
+
+def _docstring_end(lines: list[str], start: int, default: int) -> int:
+    stripped = lines[start].strip()
+    if stripped.count('"""') >= 2 or stripped.count("'''") >= 2:
+        return start + 1
+    for j in range(start + 1, len(lines)):
+        if '"""' in lines[j] or "'''" in lines[j]:
+            return j + 1
+    return default
+
+
+def _path_import_position(lines: list[str]) -> int:
+    insert_pos = 0
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(('"""', "'''")):
+            return _docstring_end(lines, i, insert_pos)
+        if not stripped or stripped.startswith(("#", "import ", "from ")):
+            insert_pos = i + 1
+        else:
+            break
+    return insert_pos
+
+
+def _build_line_mappings(
+    source: str, result: str, path_import_added: bool, path_import_line: int
+) -> list[list[tuple[int, int]]]:
+    processed_lines = result.splitlines()
+    line_mappings: list[list[tuple[int, int]]] = []
+    for i, orig_line in enumerate(source.splitlines()):
+        proc_idx = i + 1 if path_import_added and i >= path_import_line else i
+        proc_line = processed_lines[proc_idx] if proc_idx < len(processed_lines) else ""
+        line_mappings.append(_build_line_mapping(orig_line, proc_line))
+    return line_mappings
+
+
 def preprocess_with_mapping(source: str) -> PreprocessResult:
     """Preprocess xonsh source and build position mapping.
 
@@ -316,73 +419,15 @@ def preprocess_with_mapping(source: str) -> PreprocessResult:
     parse_result = parser.parse(source)
     source_bytes = source.encode("utf-8")
 
-    replacements: list[tuple[int, int, str]] = []  # (start_byte, end_byte, replacement)
-    replacement_regions: list[tuple[int, int, int, int, str]] = []  # (start_line, start_col, end_line, end_col, node_type)
-    masked_lines: set[int] = set()
-    xonsh_lines: set[int] = set()
-    user_env_vars: set[str] = set()
-
+    collector = _NodeCollector(source_bytes)
     if parse_result.tree is not None:
-        def _collect_env_assignment_name(node) -> None:
-            # env_assignment -> env_variable ($ + identifier) + '=' + rhs
-            for child in node.children:
-                if child.type == "env_variable":
-                    for sub in child.children:
-                        if sub.type == "identifier":
-                            user_env_vars.add(
-                                sub.text.decode("utf-8", errors="replace")
-                            )
-                            return
+        collector.visit(parse_result.tree.root_node)
 
-        def visit(node):
-            if node.type == "env_assignment":
-                _collect_env_assignment_name(node)
-                # fall through; env_assignment is _TRANSPARENT_TYPES below
-            if node.type in _REPLACEABLE_TYPES:
-                repl = _compute_replacement(node, source_bytes)
-                replacements.append((node.start_byte, node.end_byte, repl))
-                # Store region for synthetic semantic tokens
-                replacement_regions.append((
-                    node.start_point[0],   # start_line
-                    node.start_point[1],   # start_col
-                    node.end_point[0],     # end_line
-                    node.end_point[1],     # end_col
-                    node.type,
-                ))
-                for ln in range(node.start_point[0], node.end_point[0] + 1):
-                    xonsh_lines.add(ln)
-                return  # don't descend into replaced nodes
-            if node.type in _MASKABLE_TYPES:
-                for ln in range(node.start_point[0], node.end_point[0] + 1):
-                    masked_lines.add(ln)
-                    xonsh_lines.add(ln)
-                return
-            if node.type in _TRANSPARENT_TYPES:
-                # Descend into children (e.g. env_assignment -> env_variable + right side)
-                for child in node.children:
-                    visit(child)
-                return
-            # For all other nodes, recurse
-            for child in node.children:
-                visit(child)
-
-        visit(parse_result.tree.root_node)
-
-    # Apply byte-range replacements end→start to preserve earlier offsets
-    buf = bytearray(source_bytes)
-    for start, end, repl in sorted(replacements, reverse=True, key=lambda r: r[0]):
-        buf[start:end] = repl.encode("utf-8")
-    result = buf.decode("utf-8")
+    result = _apply_replacements(source_bytes, collector.replacements)
 
     # Apply line masking
-    if masked_lines:
-        lines = result.split("\n")
-        orig_lines = source.split("\n")
-        for ln in masked_lines:
-            if ln < len(lines) and ln < len(orig_lines):
-                indent = len(orig_lines[ln]) - len(orig_lines[ln].lstrip()) if orig_lines[ln].strip() else 0
-                lines[ln] = " " * indent + "pass"
-        result = "\n".join(lines)
+    if collector.masked_lines:
+        result = _apply_masking(result, source, collector.masked_lines)
 
     # Track if we need to add Path import (affects line numbering)
     path_import_added = False
@@ -391,53 +436,23 @@ def preprocess_with_mapping(source: str) -> PreprocessResult:
     # Add Path import if path literals were used (Path() appears in result)
     if 'Path(' in result and 'from pathlib import Path' not in result:
         lines = result.split('\n')
-        insert_pos = 0
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith('"""') or stripped.startswith("'''"):
-                if stripped.count('"""') >= 2 or stripped.count("'''") >= 2:
-                    insert_pos = i + 1
-                else:
-                    for j in range(i + 1, len(lines)):
-                        if '"""' in lines[j] or "'''" in lines[j]:
-                            insert_pos = j + 1
-                            break
-                break
-            elif stripped.startswith('#') or not stripped:
-                insert_pos = i + 1
-            elif stripped.startswith('import ') or stripped.startswith('from '):
-                insert_pos = i + 1
-            else:
-                break
-        lines.insert(insert_pos, 'from pathlib import Path')
+        path_import_line = _path_import_position(lines)
+        lines.insert(path_import_line, 'from pathlib import Path')
         result = '\n'.join(lines)
         path_import_added = True
-        path_import_line = insert_pos
 
     # Build line mappings
-    original_lines = source.splitlines()
-    processed_lines = result.splitlines()
-
-    line_mappings: list[list[tuple[int, int]]] = []
-    added_lines = 1 if path_import_added else 0
-
-    for i in range(len(original_lines)):
-        orig_line = original_lines[i]
-        proc_idx = i + added_lines if i >= path_import_line else i
-        if path_import_added and i >= path_import_line:
-            proc_idx = i + 1
-        proc_line = processed_lines[proc_idx] if proc_idx < len(processed_lines) else ""
-        line_mappings.append(_build_line_mapping(orig_line, proc_line))
+    line_mappings = _build_line_mappings(source, result, path_import_added, path_import_line)
 
     return PreprocessResult(
         source=result,
         line_mappings=line_mappings,
-        added_lines_before=added_lines,
-        added_line_position=path_import_line if path_import_added else 0,
-        masked_lines=masked_lines,
-        xonsh_lines=xonsh_lines,
-        replacement_regions=replacement_regions,
-        user_env_vars=user_env_vars,
+        added_lines_before=1 if path_import_added else 0,
+        added_line_position=path_import_line,
+        masked_lines=collector.masked_lines,
+        xonsh_lines=collector.xonsh_lines,
+        replacement_regions=collector.replacement_regions,
+        user_env_vars=collector.user_env_vars,
     )
 
 
