@@ -40,6 +40,12 @@ KNOWN_BACKENDS: dict[str, list[str]] = {
 }
 
 
+try:
+    _MarkedStringWithLanguage = lsp.MarkedStringWithLanguage
+except AttributeError:  # lsprotocol < 2025 names it MarkedString_Type1
+    _MarkedStringWithLanguage = lsp.MarkedString_Type1
+
+
 def _hover_markdown(contents: Any) -> str | None:
     """Extract markdown content from a child hover result."""
     if isinstance(contents, lsp.MarkupContent):
@@ -54,7 +60,7 @@ def _hover_markdown(contents: Any) -> str | None:
         for item in contents:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, lsp.MarkedString_Type1):
+            elif isinstance(item, _MarkedStringWithLanguage):
                 parts.append(f"```{item.language}\n{item.value}\n```")
         return "\n\n".join(parts) if parts else None
 
