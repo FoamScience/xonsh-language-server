@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from lsprotocol import types as lsp
 
+from xonsh_lsp.source_aliases import iter_alias_definitions
 from xonsh_lsp.xonsh_builtins import XONSH_MAGIC_VARS
 
 if TYPE_CHECKING:
@@ -305,108 +306,10 @@ class XonshDiagnosticsProvider:
         - Pattern B: @aliases.register + def _name()
         - Pattern C: @aliases.register("name") + def __name()
         """
-        aliases: set[str] = set()
         tree = parse_result.tree
         if tree is None:
-            return aliases
-
-        def _get_text(node) -> str:
-            return source[node.start_byte:node.end_byte]
-
-        def _is_aliases_attr(node) -> bool:
-            """Check if node is `aliases.register` attribute access."""
-            if node.type != "attribute":
-                return False
-            obj = node.child_by_field_name("object")
-            attr = node.child_by_field_name("attribute")
-            return (
-                obj is not None
-                and attr is not None
-                and _get_text(obj) == "aliases"
-                and _get_text(attr) == "register"
-            )
-
-        def _extract_string_content(node) -> str | None:
-            """Extract plain string content from a string node."""
-            if node.type == "string":
-                for child in node.children:
-                    if child.type == "string_content":
-                        return _get_text(child)
-            return None
-
-        def _alias_from_assignment(node) -> str | None:
-            """Pattern A: aliases['name'] = ..."""
-            left = node.child_by_field_name("left")
-            if left is None or left.type != "subscript":
-                return None
-            value = left.child_by_field_name("value")
-            subscript = left.child_by_field_name("subscript")
-            if value is None or subscript is None or _get_text(value) != "aliases":
-                return None
-            return _extract_string_content(subscript)
-
-        def _decorated_function_name(node) -> str | None:
-            func_def = node.child_by_field_name("definition")
-            if func_def is None:
-                func_def = next(
-                    (c for c in node.children if c.type == "function_definition"),
-                    None,
-                )
-            if func_def is None:
-                return None
-            name_node = func_def.child_by_field_name("name")
-            if name_node is None:
-                return None
-            return _get_text(name_node)
-
-        def _alias_from_call(call) -> str | None:
-            """Pattern C: @aliases.register("name")"""
-            func = call.child_by_field_name("function")
-            if func is None or not _is_aliases_attr(func):
-                return None
-            args = call.child_by_field_name("arguments")
-            if args is None:
-                return None
-            for arg in args.children:
-                name = _extract_string_content(arg)
-                if name:
-                    return name
-            return None
-
-        def _alias_from_decorator_expr(node, expr) -> str | None:
-            if _is_aliases_attr(expr):
-                # Pattern B: @aliases.register (bare attribute), strip leading _
-                fname = _decorated_function_name(node)
-                return fname.lstrip("_") if fname is not None else None
-            if expr.type == "call":
-                return _alias_from_call(expr)
-            return None
-
-        def _aliases_from_decorated(node) -> None:
-            for child in node.children:
-                if child.type != "decorator":
-                    continue
-                # The decorator's expression is its child (skip the '@')
-                for expr in child.children:
-                    if expr.type == "comment" or _get_text(expr) == "@":
-                        continue
-                    name = _alias_from_decorator_expr(node, expr)
-                    if name:
-                        aliases.add(name)
-
-        def visit(node) -> None:
-            if node.type == "assignment":
-                name = _alias_from_assignment(node)
-                if name:
-                    aliases.add(name)
-            elif node.type == "decorated_definition":
-                _aliases_from_decorated(node)
-
-            for child in node.children:
-                visit(child)
-
-        visit(tree.root_node)
-        return aliases
+            return set()
+        return {name for name, _ in iter_alias_definitions(source, tree.root_node)}
 
     def _get_split_expression_diagnostics(
         self, source: str, parse_result, source_aliases: set[str]
