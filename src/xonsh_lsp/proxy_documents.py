@@ -75,6 +75,23 @@ class _SyncState:
     preamble_lines: int = 0
 
 
+def _text_edits_by_uri(
+    edit: lsp.WorkspaceEdit,
+) -> list[tuple[str, Sequence[lsp.TextEdit]]]:
+    """List (child_uri, text_edits) pairs from `changes`, then `document_changes`."""
+    pairs: list[tuple[str, Sequence[lsp.TextEdit]]] = (
+        list(edit.changes.items()) if edit.changes else []
+    )
+    for doc_change in edit.document_changes or []:
+        if not isinstance(doc_change, lsp.TextDocumentEdit):
+            continue  # drop file-level operations for now
+        text_edits = [
+            te for te in doc_change.edits if isinstance(te, lsp.TextEdit)
+        ]
+        pairs.append((doc_change.text_document.uri, text_edits))
+    return pairs
+
+
 class ProxyDocuments:
     """Per-document sync state and position/URI mapping for the child server."""
 
@@ -177,61 +194,45 @@ class ProxyDocuments:
         a partial rename would silently corrupt code.
         """
 
-        def remap_edits(
-            child_uri: str, edits: Sequence[lsp.TextEdit]
-        ) -> tuple[str, list[lsp.TextEdit]] | None:
-            original_uri = self.uri_map.get(child_uri, child_uri)
-            state = self.sync_state.get(child_uri)
-            remapped: list[lsp.TextEdit] = []
-            for e in edits:
-                text_edit = remap_text_edit(
-                    state.preprocess_result if state else None,
-                    e.range.start.line,
-                    e.range.start.character,
-                    e.range.end.line,
-                    e.range.end.character,
-                    e.new_text,
-                    is_current=state is not None,
-                    preamble_offset=state.preamble_lines if state else 0,
-                )
-                if text_edit is None:
-                    logger.debug(
-                        f"Unmappable rename edit in {child_uri}; refusing rename"
-                    )
-                    return None
-                remapped.append(text_edit)
-            return original_uri, remapped
-
         changes: dict[str, list[lsp.TextEdit]] = {}
 
-        if edit.changes:
-            for child_uri, edits in edit.changes.items():
-                result = remap_edits(child_uri, edits)
-                if result is None:
-                    return None
-                target_uri, remapped = result
-                if remapped:
-                    changes.setdefault(target_uri, []).extend(remapped)
-
-        if edit.document_changes:
-            for doc_change in edit.document_changes:
-                if not isinstance(doc_change, lsp.TextDocumentEdit):
-                    continue  # drop file-level operations for now
-                child_uri = doc_change.text_document.uri
-                text_edits = [
-                    te for te in doc_change.edits if isinstance(te, lsp.TextEdit)
-                ]
-                result = remap_edits(child_uri, text_edits)
-                if result is None:
-                    return None
-                target_uri, remapped = result
-                if remapped:
-                    changes.setdefault(target_uri, []).extend(remapped)
+        for child_uri, edits in _text_edits_by_uri(edit):
+            result = self._remap_edits(child_uri, edits)
+            if result is None:
+                return None
+            target_uri, remapped = result
+            if remapped:
+                changes.setdefault(target_uri, []).extend(remapped)
 
         if not changes:
             return None
 
         return lsp.WorkspaceEdit(changes=changes)
+
+    def _remap_edits(
+        self, child_uri: str, edits: Sequence[lsp.TextEdit]
+    ) -> tuple[str, list[lsp.TextEdit]] | None:
+        original_uri = self.uri_map.get(child_uri, child_uri)
+        state = self.sync_state.get(child_uri)
+        remapped: list[lsp.TextEdit] = []
+        for e in edits:
+            text_edit = remap_text_edit(
+                state.preprocess_result if state else None,
+                e.range.start.line,
+                e.range.start.character,
+                e.range.end.line,
+                e.range.end.character,
+                e.new_text,
+                is_current=state is not None,
+                preamble_offset=state.preamble_lines if state else 0,
+            )
+            if text_edit is None:
+                logger.debug(
+                    f"Unmappable rename edit in {child_uri}; refusing rename"
+                )
+                return None
+            remapped.append(text_edit)
+        return original_uri, remapped
 
     def remap_workspace_symbol_uri(self, symbol: lsp.WorkspaceSymbol) -> None:
         """Remap .py URIs back to original .xsh URIs in a workspace symbol."""

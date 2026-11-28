@@ -201,6 +201,29 @@ class TestLspProxyBackendDocumentSync:
         assert "__xonsh_env__" in call_args.text_document.text
         assert call_args.text_document.language_id == "python"
 
+    def test_sync_and_map_preprocesses_once(self, monkeypatch):
+        import xonsh_lsp.proxy_documents as proxy_documents
+
+        calls = []
+        original = proxy_documents.preprocess_with_mapping
+
+        def counting(source):
+            calls.append(source)
+            return original(source)
+
+        monkeypatch.setattr(proxy_documents, "preprocess_with_mapping", counting)
+        backend = LspProxyBackend(command=["test"])
+        backend._client = MagicMock()
+
+        uri, result, [position] = backend._sync_and_map(
+            "print($HOME)\nx = 1", _test_path("file.xsh"), (1, 0)
+        )
+
+        assert len(calls) == 1
+        assert result is backend._documents.sync_state[uri].preprocess_result
+        assert position.line == 1 + backend._documents.preamble_offset(uri)
+        assert backend._documents.preamble_offset(uri) > 0
+
 
 class TestLspProxyBackendDiagnostics:
     """Test diagnostics handling."""
