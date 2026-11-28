@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from xonsh_lsp.lsp_proxy_backend import _build_xonsh_preamble
 from xonsh_lsp.preprocessing import preprocess_with_mapping
+from xonsh_lsp.proxy_documents import _build_xonsh_preamble
 from xonsh_lsp.xonsh_types import build_xonsh_env_typed_dict_lines
 
 
