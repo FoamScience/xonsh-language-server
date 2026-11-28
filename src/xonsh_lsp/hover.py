@@ -329,80 +329,99 @@ This environment variable is not currently set.
                         return _get_text(child)
             return None
 
+        def _match_subscript_alias(node) -> str | None:
+            # Pattern A: aliases['name'] = value
+            left = node.child_by_field_name("left")
+            if left is None or left.type != "subscript":
+                return None
+            value_node = left.child_by_field_name("value")
+            subscript = left.child_by_field_name("subscript")
+            if (
+                value_node is None
+                or _get_text(value_node) != "aliases"
+                or subscript is None
+            ):
+                return None
+            if _extract_string_content(subscript) != name:
+                return None
+            rhs = node.child_by_field_name("right")
+            rhs_text = _get_text(rhs) if rhs is not None else "..."
+            line_num = node.start_point[0] + 1
+            return (
+                f"## Alias: `{name}`\n\n"
+                f"**Defined at:** line {line_num}\n\n"
+                f"**Value:**\n```\n{rhs_text}\n```\n"
+            )
+
+        def _find_function_definition(node):
+            func_def = node.child_by_field_name("definition")
+            if func_def is not None:
+                return func_def
+            for c in node.children:
+                if c.type == "function_definition":
+                    return c
+            return None
+
+        def _bare_register_matches(node) -> bool:
+            # Pattern B: @aliases.register (bare)
+            func_def = _find_function_definition(node)
+            if func_def is None:
+                return False
+            name_node = func_def.child_by_field_name("name")
+            if name_node is None:
+                return False
+            return _get_text(name_node).lstrip("_") == name
+
+        def _call_register_matches(call_node) -> bool:
+            # Pattern C: @aliases.register("name") (call)
+            func = call_node.child_by_field_name("function")
+            if func is None or not _is_aliases_attr(func):
+                return False
+            args = call_node.child_by_field_name("arguments")
+            if args is None:
+                return False
+            return any(_extract_string_content(arg) == name for arg in args.children)
+
+        def _decorator_part_matches(node, deco_child) -> bool:
+            if _is_aliases_attr(deco_child):
+                return _bare_register_matches(node)
+            if deco_child.type == "call":
+                return _call_register_matches(deco_child)
+            return False
+
+        def _match_decorated_alias(node) -> str | None:
+            for child in node.children:
+                if child.type != "decorator":
+                    continue
+                for deco_child in child.children:
+                    if deco_child.type == "comment" or _get_text(deco_child) == "@":
+                        continue
+                    if _decorator_part_matches(node, deco_child):
+                        line_num = node.start_point[0] + 1
+                        func_text = _get_text(node)
+                        return (
+                            f"## Alias: `{name}`\n\n"
+                            f"**Defined at:** line {line_num}\n\n"
+                            f"**Implementation:**\n```python\n{func_text}\n```\n"
+                        )
+            return None
+
+        matchers = {
+            "assignment": _match_subscript_alias,
+            "decorated_definition": _match_decorated_alias,
+        }
+
         result: str | None = None
 
         def visit(node) -> None:
             nonlocal result
             if result is not None:
                 return
-
-            # Pattern A: aliases['name'] = value
-            if node.type == "assignment":
-                left = node.child_by_field_name("left")
-                if left is not None and left.type == "subscript":
-                    value_node = left.child_by_field_name("value")
-                    subscript = left.child_by_field_name("subscript")
-                    if (
-                        value_node is not None
-                        and _get_text(value_node) == "aliases"
-                        and subscript is not None
-                    ):
-                        alias_name = _extract_string_content(subscript)
-                        if alias_name == name:
-                            rhs = node.child_by_field_name("right")
-                            rhs_text = _get_text(rhs) if rhs is not None else "..."
-                            line_num = node.start_point[0] + 1
-                            result = (
-                                f"## Alias: `{name}`\n\n"
-                                f"**Defined at:** line {line_num}\n\n"
-                                f"**Value:**\n```\n{rhs_text}\n```\n"
-                            )
-                            return
-
-            # Patterns B & C: @aliases.register / @aliases.register("name")
-            elif node.type == "decorated_definition":
-                for child in node.children:
-                    if child.type == "decorator":
-                        for deco_child in child.children:
-                            if deco_child.type == "comment" or _get_text(deco_child) == "@":
-                                continue
-                            matched = False
-                            # Pattern B: @aliases.register (bare)
-                            if _is_aliases_attr(deco_child):
-                                func_def = node.child_by_field_name("definition")
-                                if func_def is None:
-                                    for c in node.children:
-                                        if c.type == "function_definition":
-                                            func_def = c
-                                            break
-                                if func_def is not None:
-                                    name_node = func_def.child_by_field_name("name")
-                                    if name_node is not None:
-                                        fname = _get_text(name_node).lstrip("_")
-                                        if fname == name:
-                                            matched = True
-                            # Pattern C: @aliases.register("name") (call)
-                            elif deco_child.type == "call":
-                                func = deco_child.child_by_field_name("function")
-                                if func is not None and _is_aliases_attr(func):
-                                    args = deco_child.child_by_field_name("arguments")
-                                    if args is not None:
-                                        for arg in args.children:
-                                            arg_name = _extract_string_content(arg)
-                                            if arg_name == name:
-                                                matched = True
-                                                break
-
-                            if matched:
-                                line_num = node.start_point[0] + 1
-                                func_text = _get_text(node)
-                                result = (
-                                    f"## Alias: `{name}`\n\n"
-                                    f"**Defined at:** line {line_num}\n\n"
-                                    f"**Implementation:**\n```python\n{func_text}\n```\n"
-                                )
-                                return
-
+            matcher = matchers.get(node.type)
+            if matcher is not None:
+                result = matcher(node)
+                if result is not None:
+                    return
             for child in node.children:
                 visit(child)
 
