@@ -2008,3 +2008,12 @@ class TestShadowWatchedFiles:
             backend._client.workspace_did_change_watched_files.assert_not_called()
         finally:
             self._cleanup(backend)
+
+
+class TestHoverMarkdown:
+    def test_marked_string_list_with_language(self):
+        from xonsh_lsp.lsp_proxy_backend import _hover_markdown, _MarkedStringWithLanguage
+
+        contents = ["plain", _MarkedStringWithLanguage(language="python", value="x: int")]
+
+        assert _hover_markdown(contents) == "plain\n\n```python\nx: int\n```"
