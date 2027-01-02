@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/FoamScience/xonsh-language-server/compare/v0.2.3...v0.2.4) (2027-01-02)
+
+
+### Documentation
+
+* add license ([377dcb6](https://github.com/FoamScience/xonsh-language-server/commit/377dcb6250c2445a2c3af1ec453fc5a885cdbdff))
+
 ## [0.2.3](https://github.com/FoamScience/xonsh-language-server/compare/v0.2.2...v0.2.3) (2026-11-28)
 
 
