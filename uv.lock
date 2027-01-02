@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 
 [[package]]
@@ -152,7 +152,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -373,16 +373,16 @@ wheels = [
 
 [[package]]
 name = "pygments"
-version = "2.19.2"
+version = "2.21.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b0/77/a5b8c569bf593b0140bde72ea885a803b82086995367bf2037de0159d924/pygments-2.19.2.tar.gz", hash = "sha256:636cb2477cec7f8952536970bc533bc43743542f70392ae026374600add5b887", size = 4968631, upload-time = "2025-06-21T13:39:12.283Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/ed/5d12f19e8ad5e6a2ba0e1e10cdb1de6ee77a266065dc893645412aeb82bc/pygments-2.21.1.tar.gz", hash = "sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d", size = 5025033, upload-time = "2026-12-22T15:22:01.358Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/21/705964c7812476f378728bdf590ca4b771ec72385c533964653c68e86bdc/pygments-2.19.2-py3-none-any.whl", hash = "sha256:86540386c03d588bb81d44bc3928634ff26449851e99741617ecb9037ee5ec0b", size = 1225217, upload-time = "2025-06-21T13:39:07.939Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl", hash = "sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6", size = 1256096, upload-time = "2026-12-22T15:21:59.604Z" },
 ]
 
 [[package]]
 name = "pytest"
-version = "9.0.2"
+version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama", marker = "sys_platform == 'win32'" },
@@ -393,9 +393,9 @@ dependencies = [
     { name = "pygments" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d1/db/7ef3487e0fb0049ddb5ce41d3a49c235bf9ad299b6a25d5780a89f19230f/pytest-9.0.2.tar.gz", hash = "sha256:75186651a92bd89611d1d9fc20f0b4345fd827c41ccd5c299a868a05d70edf11", size = 1568901, upload-time = "2025-12-06T21:30:51.014Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/ab/b3226f0bd7cdcf710fbede2b3548584366da3b19b5021e74f5bde2a8fa3f/pytest-9.0.2-py3-none-any.whl", hash = "sha256:711ffd45bf766d5264d487b917733b453d917afd2b0ad65223959f59089f875b", size = 374801, upload-time = "2025-12-06T21:30:49.154Z" },
+    { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
 ]
 
 [[package]]
@@ -551,15 +551,15 @@ wheels = [
 
 [[package]]
 name = "tree-sitter-xonsh"
-version = "0.2.1"
+version = "0.2.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0c/aa/ae3886c8c9674c581660f05be389c0974e0d62be9db9c55181ab4ac3c6c6/tree_sitter_xonsh-0.2.1.tar.gz", hash = "sha256:c79b9ad608acb8614218280bba17d6f4351ac0319830abfa673aa9ed7047363e", size = 344814, upload-time = "2026-05-17T19:34:40.522Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/a7/1a08999033c4a9e6d6070026938e09eba44493869c71d70d0a71dee32b09/tree_sitter_xonsh-0.2.3.tar.gz", hash = "sha256:3179f642761ac709e4ac641c28b869e69b5e7ef855dd5779dcf135f2b717ec51", size = 370750, upload-time = "2026-09-01T17:37:41.451Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/1c/efdf6ecfb3982230a3988b9936ea96fcf42d583461a377beafb5669261da/tree_sitter_xonsh-0.2.1-cp38-abi3-macosx_10_9_x86_64.whl", hash = "sha256:403a53b8943cc8e4af14a9fd83f972a6590440e740dbd8ee3d96574fcd1dc28a", size = 131801, upload-time = "2026-05-17T19:34:33.163Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/04/71d353273045fbe6cebe498d99a968fe56962e9621e7284e12f684b82788/tree_sitter_xonsh-0.2.1-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:3404e27602107049e3170529dc8e91d1022fccdff5d472fea9405fb8f73455b7", size = 142774, upload-time = "2026-05-17T19:34:35.02Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/1a/8907e2c3a0bbfae4b4e6e9a1e40d458ee7b94747720dd87a24f02634a2af/tree_sitter_xonsh-0.2.1-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:4144b004395097ab74337eb2538da06ed70e28b70371ec82b766e4fe5e45b809", size = 184018, upload-time = "2026-05-17T19:34:36.105Z" },
-    { url = "https://files.pythonhosted.org/packages/6c/e1/8d97951026d1277e84a17c7b580f51ab22cc80300e14d67b8069ec31b19b/tree_sitter_xonsh-0.2.1-cp38-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:80a71b4da8acf25768e72fb727f89cddb37e19eb580a35cffcb97b8f8cdc0693", size = 172133, upload-time = "2026-05-17T19:34:37.647Z" },
-    { url = "https://files.pythonhosted.org/packages/25/80/9be8a4283c9ffed50298d15bc678a131c5fa6b8a4b2635cf600d5ab18100/tree_sitter_xonsh-0.2.1-cp38-abi3-win_amd64.whl", hash = "sha256:689e8c32d1ca618318fc4f86c220c9935e5c502a085685d2bec334685a43afbb", size = 135140, upload-time = "2026-05-17T19:34:38.728Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/01/847472d13aed1809bf7835b0b34f7a697df2cebc4fa9082653620460dd5f/tree_sitter_xonsh-0.2.3-cp38-abi3-macosx_10_9_x86_64.whl", hash = "sha256:bcfddac4e4ccf54661008817533440bc7981e0b5f34c58c04d8946387c4b250a", size = 138938, upload-time = "2026-09-01T17:37:35.429Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/fa/46b3e07b766f34b07411c47ac7be5a079ef0f5a9c090302a8326a752294e/tree_sitter_xonsh-0.2.3-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:c542edf6a9d0f9e047acd20c2370835db1acc4351ee4f1128a8e4368ea4e8a12", size = 151375, upload-time = "2026-09-01T17:37:36.688Z" },
+    { url = "https://files.pythonhosted.org/packages/84/4f/6117d47fe920247cd88d043f412e88f8e73d4c89016052415d95d21d4e70/tree_sitter_xonsh-0.2.3-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:a6b876a31c1b6b5777b0e01d280aef333e4433f80a1b3718df49ae2c5f454f00", size = 192014, upload-time = "2026-09-01T17:37:37.945Z" },
+    { url = "https://files.pythonhosted.org/packages/09/02/9f1b7d1fd731d4241d432304f64e6c49495f6a6797b268f115f815192470/tree_sitter_xonsh-0.2.3-cp38-abi3-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:001c3a7637d7984395cd2628efb1128ab2da32f3c929a0b91ea0eff64c9cd78d", size = 180587, upload-time = "2026-09-01T17:37:39.154Z" },
+    { url = "https://files.pythonhosted.org/packages/62/a7/57ff4fd56953fd69e319470f293d09104dfb492d4d3851fadae0f5ebc414/tree_sitter_xonsh-0.2.3-cp38-abi3-win_amd64.whl", hash = "sha256:4061e867a6f25d3121e459cdfd6d30dabdce2c6210759acd8e9889cf22aa9c40", size = 142270, upload-time = "2026-09-01T17:37:40.312Z" },
 ]
 
 [[package]]
@@ -573,7 +573,7 @@ wheels = [
 
 [[package]]
 name = "xonsh-lsp"
-version = "0.2.1"
+version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "cattrs" },
@@ -613,6 +613,6 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
     { name = "tree-sitter", specifier = ">=0.25.2" },
-    { name = "tree-sitter-xonsh", specifier = ">=0.2.1" },
+    { name = "tree-sitter-xonsh", specifier = ">=0.2.2" },
 ]
 provides-extras = ["jedi", "all", "dev"]
